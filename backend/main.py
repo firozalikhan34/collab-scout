@@ -100,7 +100,7 @@ def profile(body:Profile,u=Depends(current),s=Depends(db)):
 def plans():
     return [{"id":"free","price":0,"searches":1,"contacts":2},{"id":"starter","price":449,"searches":5,"contacts":50},{"id":"growth","price":799,"searches":15,"contacts":150},{"id":"professional","price":1499,"searches":40,"contacts":400}]
 
-from discovery import suggest, brave, discover_local, NICHES
+from discovery import suggest, brave, discover_local, discover_web, NICHES
 from typing import Literal
 import httpx
 class NicheRequest(BaseModel):
@@ -116,7 +116,7 @@ def niches(body:NicheRequest,u=Depends(current)):
 class SearchRequest(BaseModel):
     region: Literal["local","national","worldwide"]="local"
 def visible(row):
-    return {"id":row.id,"niche":row.niche,"results":row.results,"created_at":row.created_at}
+    return {"id":row.id,"niche":row.niche,"results":[{"locked":True} if x.get("locked") else x for x in row.results],"created_at":row.created_at}
 @app.get("/searches")
 def history(u=Depends(current),s=Depends(db)):
     return [visible(x) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
@@ -133,7 +133,7 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
     rows=[r for r in all_rows if u.plan=="free" or r.created_at>=month]
     if len(rows)>=max_search: raise HTTPException(403,"Search quota reached")
     known={x["brand_id"] for r in all_rows for x in r.results if not x.get("locked")}
-    used={x["brand_id"] for r in rows for x in r.results if not x.get("locked")}
+    used={x["brand_id"] for r in all_rows for x in r.results if not x.get("locked") and (u.plan=="free" or x.get("unlocked_month",r.created_at.strftime("%Y-%m"))==month.strftime("%Y-%m"))}
     q=select(Brand).where(Brand.niche==p["niche"])
     if body.region!="worldwide": q=q.where(Brand.country==p["country"])
     if body.region=="local": q=q.where(Brand.city==p["city"])
@@ -147,6 +147,15 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
             brands=list(s.scalars(q.limit(200)))
         except httpx.HTTPError:
             if not brands: raise HTTPException(503,"Discovery provider unavailable; retry later")
+    if len(brands)<20 and os.getenv("BRAVE_API_KEY"):
+        try:
+            for item in discover_web(p["niche"],p["city"],p["country"],body.region):
+                if not s.scalar(select(Brand).where(Brand.website==item["website"],Brand.email==item["email"],Brand.niche==item["niche"])):
+                    s.add(Brand(**item))
+            s.flush()
+            brands=list(s.scalars(q.limit(200)))
+        except httpx.HTTPError:
+            if not brands: raise HTTPException(503,"Web discovery unavailable; retry later")
     brands=[b for b in brands if b.email or b.phone]
     if not brands: return {"results":[],"message":"No sourced contacts found; no search credit used"}
     brands.sort(key=lambda b:b.id in known)
@@ -156,7 +165,7 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
             if b.id not in known: used.add(b.id)
             results.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country))
         else:
-            results.append({"locked":True})
+            results.append({"locked":True,"brand_id":b.id})
     row=Search(user_id=u.id,niche=p["niche"],results=results)
     s.add(row);s.commit();s.refresh(row)
     return visible(row)
@@ -214,3 +223,28 @@ def verify_payment(order_id:str,u=Depends(current),s=Depends(db)):
 @app.get("/payments")
 def payment_history(u=Depends(current),s=Depends(db)):
     return [{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).where(Payment.user_id==u.id).order_by(Payment.created_at.desc()))]
+
+@app.post("/searches/{search_id}/unlock")
+def unlock_search(search_id:int,u=Depends(current),s=Depends(db)):
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update())
+    if u.plan=="free": raise HTTPException(403,"Paid membership required")
+    row=s.scalar(select(Search).where(Search.id==search_id,Search.user_id==u.id))
+    if not row: raise HTTPException(404,"Search not found")
+    rows=list(s.scalars(select(Search).where(Search.user_id==u.id)))
+    known={x["brand_id"] for r in rows for x in r.results if not x.get("locked")}
+    # Record unlocks independently of original search date.
+    month=datetime.now(timezone.utc).strftime("%Y-%m")
+    used={x["brand_id"] for r in rows for x in r.results if not x.get("locked") and x.get("unlocked_month",r.created_at.strftime("%Y-%m"))==month}
+    limit={"starter":50,"growth":150,"professional":400}[u.plan]
+    result=[]
+    for x in row.results:
+        bid=x.get("brand_id")
+        if not x.get("locked") or not bid or (bid not in known and len(used)>=limit):
+            result.append(x);continue
+        b=s.get(Brand,bid)
+        if not b: result.append(x);continue
+        if bid not in known: used.add(bid)
+        result.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country,unlocked_month=month))
+    row.results=result
+    s.commit()
+    return visible(row)
