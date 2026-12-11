@@ -1,4 +1,5 @@
-import os, re
+import os, re, time, threading
+from collections import OrderedDict
 from urllib.parse import urlparse
 import httpx
 
@@ -14,9 +15,27 @@ NICHES = {
 }
 def suggest(text):
     words = text.lower()
-    return sorted(NICHES, key=lambda n: -sum(k in words for k in NICHES[n]))[:4]
+    scores={n:sum(k in words for k in keys) for n,keys in NICHES.items()}
+    return sorted((n for n in scores if scores[n]),key=lambda n:-scores[n])[:4]
 
+_cache=OrderedDict()
+_lock=threading.Lock()
+_calls=[]
 def brave(query):
+    with _lock:
+        now=time.monotonic()
+        hit=_cache.get(query)
+        if hit and now-hit[0]<3600: return hit[1]
+        _calls[:]=[t for t in _calls if now-t<60]
+        if len(_calls)>=int(os.getenv("BRAVE_REQUESTS_PER_MINUTE","10")): return []
+        _calls.append(now)
+    result=_brave(query)
+    with _lock:
+        _cache[query]=(now,result)
+        while len(_cache)>256: _cache.popitem(last=False)
+    return result
+
+def _brave(query):
     key=os.getenv("BRAVE_API_KEY")
     if not key: return []
     with httpx.Client(timeout=12) as client:
