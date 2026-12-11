@@ -22,6 +22,7 @@ class User(Base):
     password: Mapped[str] = mapped_column(String(255))
     profile: Mapped[dict] = mapped_column(JSON, default=dict)
     plan: Mapped[str] = mapped_column(String(20), default="free")
+    paid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 class Search(Base):
     __tablename__ = "searches"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -53,6 +54,9 @@ def current(auth=Depends(bearer), s=Depends(db)):
         raise HTTPException(401,"Invalid session")
     user = s.get(User,uid)
     if not user: raise HTTPException(401,"Invalid session")
+    if user.plan != "free" and (not user.paid_until or user.paid_until <= datetime.now(timezone.utc).replace(tzinfo=None)):
+        user.plan = "free"
+        s.commit()
     return user
 class Credentials(BaseModel):
     email: EmailStr
@@ -156,3 +160,57 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
     row=Search(user_id=u.id,niche=p["niche"],results=results)
     s.add(row);s.commit();s.refresh(row)
     return visible(row)
+
+# Cashfree hosted checkout; entitlement granted only after server-side verification.
+import uuid
+from decimal import Decimal
+class Payment(Base):
+    __tablename__ = "payments"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    plan: Mapped[str] = mapped_column(String(20))
+    amount: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+PRICES={"starter":449,"growth":799,"professional":1499}
+class Checkout(BaseModel):
+    plan: Literal["starter","growth","professional"]
+    phone: str = Field(pattern=r"^[6-9][0-9]{9}$")
+def cashfree(method,path,body=None):
+    cid=os.getenv("CASHFREE_CLIENT_ID")
+    key=os.getenv("CASHFREE_CLIENT_SECRET")
+    if not cid or not key: raise HTTPException(503,"Payment gateway not configured")
+    base="https://api.cashfree.com/pg" if os.getenv("CASHFREE_MODE")=="production" else "https://sandbox.cashfree.com/pg"
+    try:
+        with httpx.Client(timeout=20) as client:
+            r=client.request(method,base+path,json=body,headers={"x-client-id":cid,"x-client-secret":key,"x-api-version":"2023-08-01"})
+            r.raise_for_status()
+            return r.json()
+    except (httpx.HTTPError,ValueError):
+        raise HTTPException(502,"Cashfree request failed")
+@app.post("/payments/checkout")
+def checkout(body:Checkout,u=Depends(current),s=Depends(db)):
+    order=Payment(id="cs_"+uuid.uuid4().hex,user_id=u.id,plan=body.plan,amount=PRICES[body.plan])
+    s.add(order);s.commit()
+    origin=os.getenv("FRONTEND_ORIGIN","http://localhost:5173").rstrip("/")
+    data=cashfree("POST","/orders",{"order_id":order.id,"order_amount":order.amount,"order_currency":"INR","customer_details":{"customer_id":str(u.id),"customer_email":u.email,"customer_phone":body.phone},"order_meta":{"return_url":origin+"/dashboard?order_id="+order.id}})
+    return {"order_id":order.id,"payment_session_id":data["payment_session_id"],"mode":"production" if os.getenv("CASHFREE_MODE")=="production" else "sandbox"}
+@app.post("/payments/{order_id}/verify")
+def verify_payment(order_id:str,u=Depends(current),s=Depends(db)):
+    order=s.scalar(select(Payment).where(Payment.id==order_id,Payment.user_id==u.id).with_for_update())
+    if not order: raise HTTPException(404,"Order not found")
+    if order.status=="paid": return {"status":"paid","plan":u.plan}
+    data=cashfree("GET","/orders/"+order.id)
+    if data.get("order_status")!="PAID": return {"status":"pending"}
+    if data.get("order_id")!=order.id or data.get("order_currency")!="INR" or Decimal(str(data.get("order_amount")))!=Decimal(order.amount):
+        raise HTTPException(409,"Payment details mismatch")
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update())
+    now=datetime.now(timezone.utc).replace(tzinfo=None)
+    u.paid_until=max(now,u.paid_until or now)+timedelta(days=30) if u.plan==order.plan else now+timedelta(days=30)
+    u.plan=order.plan
+    order.status="paid"
+    s.commit()
+    return {"status":"paid","plan":u.plan,"paid_until":u.paid_until}
+@app.get("/payments")
+def payment_history(u=Depends(current),s=Depends(db)):
+    return [{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).where(Payment.user_id==u.id).order_by(Payment.created_at.desc()))]
