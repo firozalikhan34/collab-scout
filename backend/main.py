@@ -366,3 +366,60 @@ def admin_searches(offset:int=0,u=Depends(admin),s=Depends(db)):
 @app.post("/admin/payments/{order_id}/reconcile")
 def admin_reconcile(order_id:str,u=Depends(admin),s=Depends(db)):
     return reconcile(order_id,s)
+
+from social_analytics import authorization, exchange, accounts
+from fastapi.responses import RedirectResponse
+class SocialSnapshot(Base):
+    __tablename__="social_snapshots"
+    id: Mapped[int]=mapped_column(primary_key=True)
+    user_id: Mapped[int]=mapped_column(index=True)
+    platform: Mapped[str]=mapped_column(String(20))
+    account_id: Mapped[str]=mapped_column(String(255))
+    metrics: Mapped[dict]=mapped_column(JSON)
+class SocialState(Base):
+    __tablename__="social_states"
+    nonce: Mapped[str]=mapped_column(String(64),primary_key=True)
+    user_id: Mapped[int]=mapped_column(index=True)
+    provider: Mapped[str]=mapped_column(String(20))
+    expires: Mapped[datetime]=mapped_column(DateTime)
+@app.post("/social/{provider}/connect")
+def social_connect(provider:Literal["youtube","facebook","instagram"],u=Depends(current),s=Depends(db)):
+    nonce=uuid.uuid4().hex
+    url=authorization(provider,nonce)
+    s.add(SocialState(nonce=nonce,user_id=u.id,provider=provider,expires=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(minutes=10)))
+    s.commit()
+    return {"url":url}
+@app.get("/social/callback/{provider}")
+def social_callback(provider:Literal["youtube","facebook","instagram"],state:str,code:str="",s=Depends(db)):
+    row=s.scalar(select(SocialState).where(SocialState.nonce==state).with_for_update())
+    if not row or row.provider!=provider or row.expires<datetime.now(timezone.utc).replace(tzinfo=None): raise HTTPException(400,"Invalid or expired authorization")
+    uid=row.user_id
+    s.delete(row);s.commit()
+    target=os.getenv("FRONTEND_ORIGIN","http://localhost:5173").rstrip("/")+"/dashboard"
+    try:
+        if not code: raise HTTPException(400,"Authorization cancelled")
+        items=accounts(provider,exchange(provider,code))
+        if not items: raise HTTPException(400,"No eligible accounts")
+        u=s.scalar(select(User).where(User.id==uid).with_for_update())
+        if not u: raise HTTPException(404,"Account missing")
+        existing=list(s.scalars(select(SocialSnapshot).where(SocialSnapshot.user_id==uid)))
+        limit={"free":1,"starter":1,"growth":3,"professional":10}[u.plan]
+        for item in items:
+            old=next((x for x in existing if x.platform==provider and x.account_id==item["account_id"]),None)
+            if old: old.metrics=item
+            elif len(existing)<limit:
+                old=SocialSnapshot(user_id=uid,platform=provider,account_id=item["account_id"],metrics=item)
+                s.add(old);existing.append(old)
+        s.commit()
+        return RedirectResponse(target+"?social=updated")
+    except HTTPException:
+        return RedirectResponse(target+"?social=failed")
+@app.get("/social")
+def social_list(u=Depends(current),s=Depends(db)):
+    return [{"id":x.id,**x.metrics} for x in s.scalars(select(SocialSnapshot).where(SocialSnapshot.user_id==u.id))]
+@app.delete("/social/{snapshot_id}")
+def social_delete(snapshot_id:int,u=Depends(current),s=Depends(db)):
+    x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id))
+    if not x: raise HTTPException(404,"Account not found")
+    s.delete(x);s.commit()
+    return {"status":"disconnected"}
