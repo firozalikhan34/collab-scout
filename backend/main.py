@@ -5,7 +5,7 @@ from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import create_engine, String, Integer, JSON, select
+from sqlalchemy import create_engine, String, Integer, JSON, select, DateTime
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 from pwdlib import PasswordHash
 import jwt
@@ -28,6 +28,7 @@ class Search(Base):
     user_id: Mapped[int] = mapped_column(index=True)
     niche: Mapped[str] = mapped_column(String(100))
     results: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 class Brand(Base):
     __tablename__ = "brands"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -94,3 +95,64 @@ def profile(body:Profile,u=Depends(current),s=Depends(db)):
 @app.get("/plans")
 def plans():
     return [{"id":"free","price":0,"searches":1,"contacts":2},{"id":"starter","price":449,"searches":5,"contacts":50},{"id":"growth","price":799,"searches":15,"contacts":150},{"id":"professional","price":1499,"searches":40,"contacts":400}]
+
+from discovery import suggest, brave, discover_local, NICHES
+from typing import Literal
+import httpx
+class NicheRequest(BaseModel):
+    link: str = Field(max_length=500)
+    name: str = Field(default="",max_length=100)
+@app.post("/niches")
+def niches(body:NicheRequest,u=Depends(current)):
+    text=body.name+" "+body.link
+    try:
+        text+=" "+" ".join(x.get("title","")+" "+x.get("description","") for x in brave(text)[:5])
+    except httpx.HTTPError: pass
+    return {"suggestions":suggest(text),"all":list(NICHES)}
+class SearchRequest(BaseModel):
+    region: Literal["local","national","worldwide"]="local"
+def visible(row):
+    return {"id":row.id,"niche":row.niche,"results":row.results,"created_at":row.created_at}
+@app.get("/searches")
+def history(u=Depends(current),s=Depends(db)):
+    return [visible(x) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
+@app.post("/searches")
+def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update())
+    p=u.profile
+    if not p or not p.get("niche"): raise HTTPException(400,"Confirm your niche first")
+    if body.region=="worldwide" and u.plan in ("free","starter"): raise HTTPException(403,"Upgrade for worldwide search")
+    limits={"free":(1,2),"starter":(5,50),"growth":(15,150),"professional":(40,400)}
+    max_search,max_contacts=limits[u.plan]
+    all_rows=list(s.scalars(select(Search).where(Search.user_id==u.id)))
+    month=datetime.now(timezone.utc).replace(day=1,hour=0,minute=0,second=0,microsecond=0,tzinfo=None)
+    rows=[r for r in all_rows if u.plan=="free" or r.created_at>=month]
+    if len(rows)>=max_search: raise HTTPException(403,"Search quota reached")
+    known={x["brand_id"] for r in all_rows for x in r.results if not x.get("locked")}
+    used={x["brand_id"] for r in rows for x in r.results if not x.get("locked")}
+    q=select(Brand).where(Brand.niche==p["niche"])
+    if body.region!="worldwide": q=q.where(Brand.country==p["country"])
+    if body.region=="local": q=q.where(Brand.city==p["city"])
+    brands=list(s.scalars(q.limit(200)))
+    if body.region=="local" and len(brands)<20:
+        try:
+            for item in discover_local(p["niche"],p["city"],p["country"]):
+                if not s.scalar(select(Brand).where(Brand.source==item["source"])):
+                    s.add(Brand(**item))
+            s.flush()
+            brands=list(s.scalars(q.limit(200)))
+        except httpx.HTTPError:
+            if not brands: raise HTTPException(503,"Discovery provider unavailable; retry later")
+    brands=[b for b in brands if b.email or b.phone]
+    if not brands: return {"results":[],"message":"No sourced contacts found; no search credit used"}
+    brands.sort(key=lambda b:b.id in known)
+    results=[]
+    for b in brands[:20]:
+        if b.id in known or len(used)<max_contacts:
+            if b.id not in known: used.add(b.id)
+            results.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country))
+        else:
+            results.append({"locked":True})
+    row=Search(user_id=u.id,niche=p["niche"],results=results)
+    s.add(row);s.commit();s.refresh(row)
+    return visible(row)
