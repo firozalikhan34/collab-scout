@@ -367,7 +367,7 @@ def admin_searches(offset:int=0,u=Depends(admin),s=Depends(db)):
 def admin_reconcile(order_id:str,u=Depends(admin),s=Depends(db)):
     return reconcile(order_id,s)
 
-from social_analytics import authorization, exchange, accounts
+from social_analytics import authorization, exchange, accounts, seal, unseal, refresh_access, cipher
 from fastapi.responses import RedirectResponse
 class SocialSnapshot(Base):
     __tablename__="social_snapshots"
@@ -376,6 +376,8 @@ class SocialSnapshot(Base):
     platform: Mapped[str]=mapped_column(String(20))
     account_id: Mapped[str]=mapped_column(String(255))
     metrics: Mapped[dict]=mapped_column(JSON)
+    encrypted_token: Mapped[str | None]=mapped_column(String(8192),nullable=True)
+    sync_error: Mapped[str | None]=mapped_column(String(200),nullable=True)
 class SocialState(Base):
     __tablename__="social_states"
     nonce: Mapped[str]=mapped_column(String(64),primary_key=True)
@@ -384,6 +386,7 @@ class SocialState(Base):
     expires: Mapped[datetime]=mapped_column(DateTime)
 @app.post("/social/{provider}/connect")
 def social_connect(provider:Literal["youtube","facebook","instagram"],u=Depends(current),s=Depends(db)):
+    cipher()
     nonce=uuid.uuid4().hex
     url=authorization(provider,nonce)
     s.add(SocialState(nonce=nonce,user_id=u.id,provider=provider,expires=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(minutes=10)))
@@ -398,7 +401,9 @@ def social_callback(provider:Literal["youtube","facebook","instagram"],state:str
     target=os.getenv("FRONTEND_ORIGIN","http://localhost:5173").rstrip("/")+"/dashboard"
     try:
         if not code: raise HTTPException(400,"Authorization cancelled")
-        items=accounts(provider,exchange(provider,code))
+        credentials=exchange(provider,code)
+        encrypted=seal(credentials)
+        items=accounts(provider,credentials["access_token"])
         if not items: raise HTTPException(400,"No eligible accounts")
         u=s.scalar(select(User).where(User.id==uid).with_for_update())
         if not u: raise HTTPException(404,"Account missing")
@@ -410,16 +415,55 @@ def social_callback(provider:Literal["youtube","facebook","instagram"],state:str
             elif len(existing)<limit:
                 old=SocialSnapshot(user_id=uid,platform=provider,account_id=item["account_id"],metrics=item)
                 s.add(old);existing.append(old)
+            else: continue
+            old.encrypted_token=encrypted
+            old.sync_error=None
+            s.flush()
+            record_social(s,old)
         s.commit()
         return RedirectResponse(target+"?social=updated")
     except HTTPException:
         return RedirectResponse(target+"?social=failed")
 @app.get("/social")
 def social_list(u=Depends(current),s=Depends(db)):
-    return [{"id":x.id,**x.metrics} for x in s.scalars(select(SocialSnapshot).where(SocialSnapshot.user_id==u.id))]
+    return [{"id":x.id,**x.metrics,"sync_error":x.sync_error} for x in s.scalars(select(SocialSnapshot).where(SocialSnapshot.user_id==u.id))]
 @app.delete("/social/{snapshot_id}")
 def social_delete(snapshot_id:int,u=Depends(current),s=Depends(db)):
     x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id))
     if not x: raise HTTPException(404,"Account not found")
+    from sqlalchemy import delete
+    s.execute(delete(SocialHistory).where(SocialHistory.snapshot_id==x.id))
     s.delete(x);s.commit()
     return {"status":"disconnected"}
+
+class SocialHistory(Base):
+    __tablename__="social_history"
+    snapshot_id: Mapped[int]=mapped_column(primary_key=True)
+    day: Mapped[str]=mapped_column(String(10),primary_key=True)
+    metrics: Mapped[dict]=mapped_column(JSON)
+def record_social(s,x):
+    day=datetime.now(timezone.utc).date().isoformat()
+    h=s.get(SocialHistory,(x.id,day))
+    if h: h.metrics=x.metrics
+    else: s.add(SocialHistory(snapshot_id=x.id,day=day,metrics=x.metrics))
+def sync_social(s,x):
+    if not x.encrypted_token: raise HTTPException(409,"Reconnect required")
+    credentials=unseal(x.encrypted_token)
+    items=accounts(x.platform,refresh_access(x.platform,credentials))
+    item=next((i for i in items if i["account_id"]==x.account_id),None)
+    if not item: raise HTTPException(409,"Reconnect required")
+    x.metrics=item
+    x.sync_error=None
+    record_social(s,x)
+@app.post("/social/{snapshot_id}/refresh")
+def social_refresh(snapshot_id:int,u=Depends(current),s=Depends(db)):
+    x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id).with_for_update())
+    if not x: raise HTTPException(404,"Account not found")
+    if datetime.now(timezone.utc)-datetime.fromisoformat(x.metrics["synced_at"])<timedelta(minutes=15): return {"id":x.id,**x.metrics}
+    sync_social(s,x);s.commit()
+    return {"id":x.id,**x.metrics}
+@app.get("/social/{snapshot_id}/history")
+def social_history(snapshot_id:int,u=Depends(current),s=Depends(db)):
+    x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id))
+    if not x: raise HTTPException(404,"Account not found")
+    return [{"day":h.day,**h.metrics} for h in reversed(list(s.scalars(select(SocialHistory).where(SocialHistory.snapshot_id==x.id).order_by(SocialHistory.day.desc()).limit(90))))]
