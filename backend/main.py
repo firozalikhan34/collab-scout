@@ -85,7 +85,7 @@ def register(body:Credentials,s=Depends(db)):
 @app.post("/auth/login")
 def login(body:Credentials,s=Depends(db)):
     u=s.scalar(select(User).where(User.email==body.email.lower()))
-    if not u or not passwords.verify(body.password,u.password): raise HTTPException(401,"Invalid credentials")
+    if not u or not u.password or not passwords.verify(body.password,u.password): raise HTTPException(401,"Invalid credentials")
     return token(u)
 @app.get("/me")
 def me(u=Depends(current)): return {"email":u.email,"profile":u.profile,"plan":u.plan}
@@ -206,7 +206,12 @@ def checkout(body:Checkout,u=Depends(current),s=Depends(db)):
     return {"order_id":order.id,"payment_session_id":data["payment_session_id"],"mode":"production" if os.getenv("CASHFREE_MODE")=="production" else "sandbox"}
 @app.post("/payments/{order_id}/verify")
 def verify_payment(order_id:str,u=Depends(current),s=Depends(db)):
-    order=s.scalar(select(Payment).where(Payment.id==order_id,Payment.user_id==u.id).with_for_update())
+    return reconcile(order_id,s,u.id)
+def reconcile(order_id,s,user_id=None):
+    q=select(Payment).where(Payment.id==order_id)
+    if user_id is not None: q=q.where(Payment.user_id==user_id)
+    order=s.scalar(q.with_for_update())
+    if order: u=s.get(User,order.user_id)
     if not order: raise HTTPException(404,"Order not found")
     if order.status=="paid": return {"status":"paid","plan":u.plan}
     data=cashfree("GET","/orders/"+order.id)
@@ -248,3 +253,69 @@ def unlock_search(search_id:int,u=Depends(current),s=Depends(db)):
     row.results=result
     s.commit()
     return visible(row)
+
+from fastapi import Request
+import hmac, hashlib, base64, time
+from google.oauth2 import id_token
+from google.auth.transport import requests as google_requests
+class GoogleCredential(BaseModel):
+    credential: str = Field(max_length=10000)
+class GoogleIdentity(Base):
+    __tablename__="google_identities"
+    subject: Mapped[str]=mapped_column(String(255),primary_key=True)
+    user_id: Mapped[int]=mapped_column(unique=True)
+@app.post("/auth/google")
+def google_login(body:GoogleCredential,s=Depends(db)):
+    client=os.getenv("GOOGLE_CLIENT_ID")
+    if not client: raise HTTPException(503,"Google login not configured")
+    try:
+        claims=id_token.verify_oauth2_token(body.credential,google_requests.Request(),client)
+        if not claims.get("email_verified"): raise ValueError("Unverified email")
+        subject=claims["sub"]
+        email=claims["email"].lower()
+    except (ValueError,KeyError): raise HTTPException(401,"Invalid Google credential")
+    identity=s.get(GoogleIdentity,subject)
+    if identity:
+        u=s.get(User,identity.user_id)
+        if not u: raise HTTPException(401,"Account unavailable")
+        return token(u)
+    if s.scalar(select(User).where(User.email==email)):
+        raise HTTPException(409,"Email already registered; use password login")
+    from sqlalchemy.exc import IntegrityError
+    u=User(email=email,password="")
+    s.add(u)
+    try:
+        s.flush()
+        s.add(GoogleIdentity(subject=subject,user_id=u.id))
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409,"Account already exists; retry login")
+    return token(u)
+@app.post("/payments/webhook")
+async def cashfree_webhook(request:Request,s=Depends(db)):
+    import json
+    key=os.getenv("CASHFREE_CLIENT_SECRET")
+    if not key: raise HTTPException(503,"Webhook not configured")
+    timestamp=request.headers.get("x-webhook-timestamp","")
+    signature=request.headers.get("x-webhook-signature","")
+    raw=await request.body()
+    expected=base64.b64encode(hmac.new(key.encode(),timestamp.encode()+raw,hashlib.sha256).digest()).decode()
+    if not timestamp or not hmac.compare_digest(signature,expected): raise HTTPException(401,"Invalid signature")
+    try: event=json.loads(raw)
+    except ValueError: raise HTTPException(400,"Invalid payload")
+    if event.get("type")!="PAYMENT_SUCCESS_WEBHOOK": return {"status":"ignored"}
+    order_id=event.get("data",{}).get("order",{}).get("order_id")
+    if not order_id: raise HTTPException(400,"Missing order")
+    return reconcile(order_id,s)
+def admin(u=Depends(current)):
+    allowed={x.strip().lower() for x in os.getenv("ADMIN_EMAILS","").split(",") if x.strip()}
+    # Require verified Google identity for administrative access.
+    if u.email not in allowed: raise HTTPException(403,"Admin access required")
+    return u
+@app.get("/admin/overview")
+def admin_overview(u=Depends(admin),s=Depends(db)):
+    from sqlalchemy import func
+    if not s.scalar(select(GoogleIdentity).where(GoogleIdentity.user_id==u.id)):
+        raise HTTPException(403,"Verified administrator identity required")
+    return {"users":s.scalar(select(func.count()).select_from(User)),"brands":s.scalar(select(func.count()).select_from(Brand)),"searches":s.scalar(select(func.count()).select_from(Search)),"paid_orders":s.scalar(select(func.count()).select_from(Payment).where(Payment.status=="paid")),"revenue_inr":s.scalar(select(func.coalesce(func.sum(Payment.amount),0)).where(Payment.status=="paid")),"recent_payments":[{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).order_by(Payment.created_at.desc()).limit(50))]}
