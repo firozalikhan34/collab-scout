@@ -1,0 +1,8 @@
+[Unit]
+Description=CollabScout social sync
+[Service]
+Type=oneshot
+User=collabscout
+WorkingDirectory=/opt/collabscout/backend
+EnvironmentFile=/opt/collabscout/backend/.env
+ExecStart=/opt/collabscout/backend/.venv/bin/python sync_social.py
