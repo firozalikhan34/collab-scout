@@ -308,10 +308,12 @@ async def cashfree_webhook(request:Request,s=Depends(db)):
     order_id=event.get("data",{}).get("order",{}).get("order_id")
     if not order_id: raise HTTPException(400,"Missing order")
     return reconcile(order_id,s)
-def admin(u=Depends(current)):
+def admin(u=Depends(current),s=Depends(db)):
     allowed={x.strip().lower() for x in os.getenv("ADMIN_EMAILS","").split(",") if x.strip()}
     # Require verified Google identity for administrative access.
     if u.email not in allowed: raise HTTPException(403,"Admin access required")
+    if not s.scalar(select(GoogleIdentity).where(GoogleIdentity.user_id==u.id)):
+        raise HTTPException(403,"Verified administrator identity required")
     return u
 @app.get("/admin/overview")
 def admin_overview(u=Depends(admin),s=Depends(db)):
@@ -319,3 +321,16 @@ def admin_overview(u=Depends(admin),s=Depends(db)):
     if not s.scalar(select(GoogleIdentity).where(GoogleIdentity.user_id==u.id)):
         raise HTTPException(403,"Verified administrator identity required")
     return {"users":s.scalar(select(func.count()).select_from(User)),"brands":s.scalar(select(func.count()).select_from(Brand)),"searches":s.scalar(select(func.count()).select_from(Search)),"paid_orders":s.scalar(select(func.count()).select_from(Payment).where(Payment.status=="paid")),"revenue_inr":s.scalar(select(func.coalesce(func.sum(Payment.amount),0)).where(Payment.status=="paid")),"recent_payments":[{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).order_by(Payment.created_at.desc()).limit(50))]}
+
+@app.get("/admin/users")
+def admin_users(offset:int=0,u=Depends(admin),s=Depends(db)):
+    return [{"id":x.id,"email":x.email,"plan":x.plan,"paid_until":x.paid_until} for x in s.scalars(select(User).order_by(User.id.desc()).offset(max(0,offset)).limit(50))]
+@app.get("/admin/brands")
+def admin_brands(offset:int=0,u=Depends(admin),s=Depends(db)):
+    return [{"id":x.id,"name":x.name,"niche":x.niche,"source":x.source,"city":x.city,"country":x.country} for x in s.scalars(select(Brand).order_by(Brand.id.desc()).offset(max(0,offset)).limit(50))]
+@app.get("/admin/searches")
+def admin_searches(offset:int=0,u=Depends(admin),s=Depends(db)):
+    return [{"id":x.id,"user_id":x.user_id,"niche":x.niche,"created_at":x.created_at,"count":len(x.results)} for x in s.scalars(select(Search).order_by(Search.id.desc()).offset(max(0,offset)).limit(50))]
+@app.post("/admin/payments/{order_id}/reconcile")
+def admin_reconcile(order_id:str,u=Depends(admin),s=Depends(db)):
+    return reconcile(order_id,s)
