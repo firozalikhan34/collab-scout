@@ -27,7 +27,7 @@ def authorization(provider,state):
     cid,_,redirect=config(provider)
     params=dict(client_id=cid,redirect_uri=redirect,response_type="code",state=state)
     if provider=="youtube":
-        params.update(scope="https://www.googleapis.com/auth/youtube.readonly",access_type="online",prompt="select_account")
+        params.update(scope="https://www.googleapis.com/auth/youtube.readonly",access_type="offline",prompt="consent")
         base="https://accounts.google.com/o/oauth2/v2/auth"
     else:
         params["scope"]="pages_show_list,pages_read_engagement,read_insights"+(",instagram_basic,instagram_manage_insights" if provider=="instagram" else "")
@@ -38,8 +38,9 @@ def exchange(provider,code):
     cid,secret,redirect=config(provider)
     params=dict(client_id=cid,client_secret=secret,redirect_uri=redirect,code=code)
     if provider=="youtube":
-        return call("https://oauth2.googleapis.com/token",body={**params,"grant_type":"authorization_code"})["access_token"]
-    return call(graph()+"/oauth/access_token",params=params)["access_token"]
+        return call("https://oauth2.googleapis.com/token",body={**params,"grant_type":"authorization_code"})
+    short=call(graph()+"/oauth/access_token",params=params)["access_token"]
+    return call(graph()+"/oauth/access_token",params={"grant_type":"fb_exchange_token","client_id":cid,"client_secret":secret,"fb_exchange_token":short})
 
 def count(v):
     return int(v) if v is not None else None
@@ -78,3 +79,25 @@ def accounts(provider,token):
         except HTTPException: pass
         result.append(item)
     return result
+
+def refresh_access(provider,credentials):
+    if provider=="youtube":
+        cid,secret,_=config(provider)
+        if not credentials.get("refresh_token"): raise HTTPException(409,"Reconnect required")
+        fresh=call("https://oauth2.googleapis.com/token",body={"client_id":cid,"client_secret":secret,"refresh_token":credentials["refresh_token"],"grant_type":"refresh_token"})
+        return fresh["access_token"]
+    return credentials["access_token"]
+
+def cipher():
+    from cryptography.fernet import Fernet
+    key=os.getenv("SOCIAL_TOKEN_KEY")
+    if not key: raise HTTPException(503,"Social token encryption not configured")
+    return Fernet(key.encode())
+
+def seal(credentials):
+    import json
+    return cipher().encrypt(json.dumps(credentials).encode()).decode()
+
+def unseal(value):
+    import json
+    return json.loads(cipher().decrypt(value.encode()))
