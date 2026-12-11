@@ -26,6 +26,8 @@ class User(Base):
     password: Mapped[str] = mapped_column(String(255))
     profile: Mapped[dict] = mapped_column(JSON, default=dict)
     plan: Mapped[str] = mapped_column(String(20), default="free")
+    email_verified: Mapped[bool]=mapped_column(default=False)
+    auth_version: Mapped[int]=mapped_column(default=0)
     paid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 class Search(Base):
     __tablename__ = "searches"
@@ -53,7 +55,7 @@ _rate_buckets={}
 async def security_middleware(request,call_next):
     import time
     path=request.url.path
-    if request.method=="POST" and path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout"):
+    if request.method=="POST" and path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout","/auth/forgot","/auth/resend-verification","/auth/reset","/auth/verify"):
         key=(request.client.host if request.client else "unknown",path)
         now=time.monotonic()
         with _rate_lock:
@@ -77,11 +79,12 @@ passwords = PasswordHash.recommended()
 bearer = HTTPBearer()
 def current(auth=Depends(bearer), s=Depends(db)):
     try:
-        uid = int(jwt.decode(auth.credentials,secret,algorithms=["HS256"])["sub"])
+        claims=jwt.decode(auth.credentials,secret,algorithms=["HS256"])
+        uid = int(claims["sub"])
     except (jwt.PyJWTError, ValueError, KeyError):
         raise HTTPException(401,"Invalid session")
     user = s.get(User,uid)
-    if not user: raise HTTPException(401,"Invalid session")
+    if not user or claims.get("ver",0)!=user.auth_version: raise HTTPException(401,"Invalid session")
     if user.plan != "free" and (not user.paid_until or user.paid_until <= datetime.now(timezone.utc).replace(tzinfo=None)):
         user.plan = "free"
         s.commit()
@@ -97,7 +100,7 @@ class Profile(BaseModel):
     social_links: list[str] = Field(max_length=10)
     niche: str = Field(min_length=1,max_length=100)
 def token(user):
-    return {"access_token":jwt.encode({"sub":str(user.id),"exp":datetime.now(timezone.utc)+timedelta(hours=12)},secret,algorithm="HS256")}
+    return {"access_token":jwt.encode({"sub":str(user.id),"ver":user.auth_version,"exp":datetime.now(timezone.utc)+timedelta(hours=12)},secret,algorithm="HS256")}
 @app.get("/health")
 def health(): return {"status":"ok"}
 @app.post("/auth/register",status_code=201)
@@ -116,7 +119,7 @@ def login(body:Credentials,s=Depends(db)):
     if not u or not u.password or not passwords.verify(body.password,u.password): raise HTTPException(401,"Invalid credentials")
     return token(u)
 @app.get("/me")
-def me(u=Depends(current)): return {"email":u.email,"profile":u.profile,"plan":u.plan}
+def me(u=Depends(current)): return {"email":u.email,"profile":u.profile,"plan":u.plan,"email_verified":u.email_verified}
 @app.put("/me/profile")
 def profile(body:Profile,u=Depends(current),s=Depends(db)):
     limits={"free":1,"starter":1,"growth":3,"professional":10}
@@ -314,7 +317,7 @@ def google_login(body:GoogleCredential,s=Depends(db)):
     if s.scalar(select(User).where(User.email==email)):
         raise HTTPException(409,"Email already registered; use password login")
     from sqlalchemy.exc import IntegrityError
-    u=User(email=email,password="")
+    u=User(email=email,password="",email_verified=True)
     s.add(u)
     try:
         s.flush()
@@ -467,3 +470,66 @@ def social_history(snapshot_id:int,u=Depends(current),s=Depends(db)):
     x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id))
     if not x: raise HTTPException(404,"Account not found")
     return [{"day":h.day,**h.metrics} for h in reversed(list(s.scalars(select(SocialHistory).where(SocialHistory.snapshot_id==x.id).order_by(SocialHistory.day.desc()).limit(90))))]
+
+import secrets, smtplib
+from email.message import EmailMessage
+class EmailAction(Base):
+    __tablename__="email_actions"
+    digest: Mapped[str]=mapped_column(String(64),primary_key=True)
+    user_id: Mapped[int]=mapped_column(index=True)
+    purpose: Mapped[str]=mapped_column(String(20))
+    expires: Mapped[datetime]=mapped_column(DateTime)
+class EmailRequest(BaseModel):
+    email: EmailStr
+class ActionRequest(BaseModel):
+    token: str=Field(min_length=20,max_length=200)
+class ResetRequest(ActionRequest):
+    password: str=Field(min_length=8,max_length=128)
+def send_action(s,u,purpose):
+    from sqlalchemy import delete
+    host=os.getenv("SMTP_HOST")
+    if not host: raise HTTPException(503,"Email delivery not configured")
+    raw=secrets.token_urlsafe(32)
+    s.execute(delete(EmailAction).where(EmailAction.user_id==u.id,EmailAction.purpose==purpose))
+    s.add(EmailAction(digest=hashlib.sha256(raw.encode()).hexdigest(),user_id=u.id,purpose=purpose,expires=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(minutes=30)))
+    s.commit()
+    url=os.getenv("FRONTEND_ORIGIN","http://localhost:5173").rstrip("/")+"/"+("reset-password" if purpose=="reset" else "verify-email")+"#"+raw
+    msg=EmailMessage()
+    msg["From"]=os.environ["SMTP_FROM"]
+    msg["To"]=u.email
+    msg["Subject"]="CollabScout: "+("Reset password" if purpose=="reset" else "Verify email")
+    msg.set_content("Open this link within 30 minutes: "+url+"\nIgnore this email if you did not request it.")
+    try:
+        with smtplib.SMTP(host,int(os.getenv("SMTP_PORT","587")),timeout=15) as smtp:
+            smtp.starttls()
+            if os.getenv("SMTP_USER"): smtp.login(os.environ["SMTP_USER"],os.environ["SMTP_PASSWORD"])
+            smtp.send_message(msg)
+    except (OSError,smtplib.SMTPException): raise HTTPException(503,"Email delivery unavailable")
+def consume_action(s,raw,purpose):
+    row=s.scalar(select(EmailAction).where(EmailAction.digest==hashlib.sha256(raw.encode()).hexdigest()).with_for_update())
+    if not row or row.purpose!=purpose or row.expires<datetime.now(timezone.utc).replace(tzinfo=None): raise HTTPException(400,"Invalid or expired link")
+    u=s.scalar(select(User).where(User.id==row.user_id).with_for_update())
+    if not u: raise HTTPException(400,"Invalid link")
+    s.delete(row)
+    return u
+@app.post("/auth/resend-verification")
+def resend_verification(u=Depends(current),s=Depends(db)):
+    if not u.email_verified: send_action(s,u,"verify")
+    return {"status":"ok"}
+@app.post("/auth/verify")
+def verify_email(body:ActionRequest,s=Depends(db)):
+    u=consume_action(s,body.token,"verify")
+    u.email_verified=True;s.commit()
+    return {"status":"verified"}
+@app.post("/auth/forgot")
+def forgot(body:EmailRequest,s=Depends(db)):
+    u=s.scalar(select(User).where(User.email==body.email.lower()))
+    if u and u.password:
+        try: send_action(s,u,"reset")
+        except HTTPException: pass
+    return {"status":"If eligible, a reset link will be sent"}
+@app.post("/auth/reset")
+def reset(body:ResetRequest,s=Depends(db)):
+    u=consume_action(s,body.token,"reset")
+    u.password=passwords.hash(body.password);u.auth_version+=1;s.commit()
+    return {"status":"Password updated"}
