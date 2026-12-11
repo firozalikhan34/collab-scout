@@ -2,6 +2,10 @@ import os
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from urllib.parse import urlparse
+from collections import defaultdict, deque
+from threading import Lock
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
@@ -43,6 +47,30 @@ class Brand(Base):
     source: Mapped[str] = mapped_column(String(500))
 app = FastAPI(title="CollabScout")
 app.add_middleware(CORSMiddleware, allow_origins=[os.getenv("FRONTEND_ORIGIN","http://localhost:5173")], allow_methods=["*"], allow_headers=["*"])
+_rate_lock=Lock()
+_rate_buckets={}
+@app.middleware("http")
+async def security_middleware(request,call_next):
+    import time
+    path=request.url.path
+    if request.method=="POST" and path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout"):
+        key=(request.client.host if request.client else "unknown",path)
+        now=time.monotonic()
+        with _rate_lock:
+            for k in list(_rate_buckets):
+                if not _rate_buckets[k] or now-_rate_buckets[k][-1]>=60: del _rate_buckets[k]
+            if key not in _rate_buckets and len(_rate_buckets)>=10000:
+                return JSONResponse({"detail":"Server busy"},status_code=429)
+            bucket=_rate_buckets.setdefault(key,deque())
+            while bucket and now-bucket[0]>=60: bucket.popleft()
+            if len(bucket)>=10: return JSONResponse({"detail":"Too many requests"},status_code=429,headers={"Retry-After":"60"})
+            bucket.append(now)
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="no-referrer"
+    if path.startswith(("/me","/searches","/auth","/payments","/admin")): response.headers["Cache-Control"]="no-store"
+    return response
 def db():
     with Session(engine) as session: yield session
 passwords = PasswordHash.recommended()
@@ -93,6 +121,10 @@ def me(u=Depends(current)): return {"email":u.email,"profile":u.profile,"plan":u
 def profile(body:Profile,u=Depends(current),s=Depends(db)):
     limits={"free":1,"starter":1,"growth":3,"professional":10}
     if len(body.social_links)>limits[u.plan]: raise HTTPException(403,"Social account limit exceeded")
+    if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
+    for link in body.social_links:
+        parsed=urlparse(link)
+        if len(link)>500 or parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password: raise HTTPException(422,"Enter valid HTTPS social links")
     u.profile=body.model_dump()
     s.commit()
     return u.profile
@@ -122,7 +154,7 @@ def history(u=Depends(current),s=Depends(db)):
     return [visible(x) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
 @app.post("/searches")
 def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
-    u=s.scalar(select(User).where(User.id==u.id).with_for_update())
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
     p=u.profile
     if not p or not p.get("niche"): raise HTTPException(400,"Confirm your niche first")
     if body.region=="worldwide" and u.plan in ("free","starter"): raise HTTPException(403,"Upgrade for worldwide search")
@@ -163,7 +195,7 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
     for b in brands[:20]:
         if b.id in known or len(used)<max_contacts:
             if b.id not in known: used.add(b.id)
-            results.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country))
+            results.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country,unlocked_month=next((z.get("unlocked_month",r.created_at.strftime("%Y-%m")) for r in all_rows for z in r.results if not z.get("locked") and z.get("brand_id")==b.id),month.strftime("%Y-%m"))))
         else:
             results.append({"locked":True,"brand_id":b.id})
     row=Search(user_id=u.id,niche=p["niche"],results=results)
@@ -248,8 +280,8 @@ def unlock_search(search_id:int,u=Depends(current),s=Depends(db)):
             result.append(x);continue
         b=s.get(Brand,bid)
         if not b: result.append(x);continue
-        if bid not in known: used.add(bid)
-        result.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country,unlocked_month=month))
+        if bid not in known: used.add(bid); known.add(bid)
+        result.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country,unlocked_month=next((z.get("unlocked_month",r.created_at.strftime("%Y-%m")) for r in rows for z in r.results if not z.get("locked") and z.get("brand_id")==bid),month)))
     row.results=result
     s.commit()
     return visible(row)
