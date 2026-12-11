@@ -43,3 +43,21 @@ def discover_local(niche,city,country):
         if not (email or phone): continue
         results.append(dict(name=t["name"][:200],niche=niche,city=city,country=country,email=email[:254],phone=phone[:50],website=website[:500],source=f'https://www.openstreetmap.org/{e["type"]}/{e["id"]}'))
     return results
+
+# Search-index contact discovery: only explicit business contacts in public snippets.
+def discover_web(niche, city, country, region):
+    location = city+" "+country if region=="local" else country if region=="national" else ""
+    results=[]
+    for term in NICHES.get(niche,[niche])[:3]:
+        for item in brave(f'{term} business official contact email {location}'):
+            url=item.get("url","")
+            parsed=urlparse(url)
+            if parsed.scheme!="https" or not parsed.hostname: continue
+            if any(parsed.hostname==d or parsed.hostname.endswith("."+d) for d in ["facebook.com","instagram.com","linkedin.com","youtube.com","yelp.com","justdial.com"]): continue
+            snippet=item.get("description","")
+            emails=re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",snippet)
+            host=parsed.hostname.removeprefix("www.")
+            emails=[e for e in emails if e.split("@")[-1].lower()==host or host.endswith("."+e.split("@")[-1].lower())]
+            if not emails: continue
+            results.append(dict(name=item.get("title",host)[:200],niche=niche,city=city if region=="local" else "",country=country if region!="worldwide" else "",website=("https://"+parsed.hostname)[:500],email=emails[0][:254],phone="",source=url[:500]))
+    return results
