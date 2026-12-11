@@ -7,6 +7,7 @@ from fastapi import HTTPException
 def config(provider):
     prefix="YOUTUBE" if provider=="youtube" else "META"
     values=[os.getenv(prefix+"_"+k) for k in ("CLIENT_ID","CLIENT_SECRET","REDIRECT_URI")]
+    if provider=="instagram": values[2]=os.getenv("META_INSTAGRAM_REDIRECT_URI")
     if not all(values): raise HTTPException(503,"Social integration not configured")
     return values
 
