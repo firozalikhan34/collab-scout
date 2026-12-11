@@ -1,0 +1,13 @@
+[Unit]
+Description=CollabScout API
+After=network.target
+[Service]
+User=collabscout
+WorkingDirectory=/opt/collabscout/backend
+EnvironmentFile=/opt/collabscout/backend/.env
+ExecStart=/opt/collabscout/backend/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
