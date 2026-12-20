@@ -1195,7 +1195,7 @@ def brand_campaigns(offset:int=0,u=Depends(brand_account),s=Depends(db)):
 def create_campaign(body:CampaignInput,u=Depends(brand_account),s=Depends(db)):
     profile=lock_brand(s,u.id)
     if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
-    count=s.scalar(select(func.count()).select_from(Campaign).where(Campaign.brand_user_id==u.id,Campaign.status.in_(["pending","approved"]),Campaign.deadline>=campaign_today().isoformat()))
+    count=len(list(s.scalars(select(Campaign.id).where(Campaign.brand_user_id==u.id,Campaign.status.in_(["pending","approved"]),Campaign.deadline>=campaign_today().isoformat()).with_for_update())))
     if count>=10: raise HTTPException(403,"Up to ten open or pending campaigns per brand")
     row=Campaign(brand_user_id=u.id,payload=body.model_dump(mode="json",exclude={"confirm_public"}),niche=body.niche,platform=body.platform,deadline=body.deadline.isoformat(),status="pending",review_note="",updated_at=utc_now())
     s.add(row);s.commit();s.refresh(row)
@@ -1212,9 +1212,9 @@ def edit_campaign(campaign_id:int,body:CampaignInput,u=Depends(brand_account),s=
     row=owned_campaign(s,campaign_id,u.id)
     if row.status=="closed": raise HTTPException(409,"Closed campaigns cannot be edited")
     if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
-    if s.scalar(select(func.count()).select_from(CampaignApplication).where(CampaignApplication.campaign_id==row.id)):
+    if s.scalar(select(CampaignApplication.campaign_id).where(CampaignApplication.campaign_id==row.id).limit(1).with_for_update()) is not None:
         raise HTTPException(409,"Campaigns with applications cannot be edited; close and create a new campaign")
-    count=s.scalar(select(func.count()).select_from(Campaign).where(Campaign.brand_user_id==u.id,Campaign.id!=row.id,Campaign.status.in_(["pending","approved"]),Campaign.deadline>=campaign_today().isoformat()))
+    count=len(list(s.scalars(select(Campaign.id).where(Campaign.brand_user_id==u.id,Campaign.id!=row.id,Campaign.status.in_(["pending","approved"]),Campaign.deadline>=campaign_today().isoformat()).with_for_update())))
     if count>=10: raise HTTPException(403,"Up to ten open or pending campaigns per brand")
     row.payload=body.model_dump(mode="json",exclude={"confirm_public"})
     row.niche=body.niche;row.platform=body.platform;row.deadline=body.deadline.isoformat()
@@ -1260,8 +1260,8 @@ def apply_campaign(campaign_id:int,body:ApplicationInput,u=Depends(creator),s=De
     campaign=owned_campaign(s,campaign_id,owner)
     if campaign.status!="approved" or campaign.deadline<campaign_today().isoformat():
         raise HTTPException(409,"Campaign is no longer accepting applications")
-    if s.get(CampaignApplication,(campaign_id,u.id)): raise HTTPException(409,"You already applied to this campaign")
-    if s.scalar(select(func.count()).select_from(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id))>=500:
+    if s.scalar(select(CampaignApplication.campaign_id).where(CampaignApplication.campaign_id==campaign_id,CampaignApplication.creator_id==u.id).with_for_update()) is not None: raise HTTPException(409,"You already applied to this campaign")
+    if len(list(s.scalars(select(CampaignApplication.creator_id).where(CampaignApplication.campaign_id==campaign_id).limit(500).with_for_update())))>=500:
         raise HTTPException(409,"Campaign application limit reached")
     now=utc_now()
     row=CampaignApplication(campaign_id=campaign_id,creator_id=u.id,payload=body.model_dump(mode="json",exclude={"confirm_share"}),status="submitted",created_at=now,updated_at=now)

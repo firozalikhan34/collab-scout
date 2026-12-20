@@ -390,3 +390,36 @@ def test_campaign_marketplace_privacy_and_lifecycle(client,monkeypatch):
     assert client.post(f"/brand/campaigns/{campaign_id}/close",headers=brand).status_code==200
     assert client.get(f"/public/campaigns/{campaign_id}").status_code==404
     assert client.post(f"/campaigns/{campaign_id}/apply",headers=stranger,json=application).status_code==409
+
+
+def test_budget_counts_outbound_attempt_and_not_cache(client,monkeypatch):
+    import main,discovery,httpx
+    from provider_budget import DEFAULT_POLICY,reserve_request,budget_scope
+    from sqlalchemy.orm import Session
+    from copy import deepcopy
+    policy=deepcopy(DEFAULT_POLICY)
+    policy["brave"].update(daily=2,monthly=2)
+    with Session(engine) as s:
+        s.add(main.ProviderBudget(id=1,policy=policy));s.commit()
+    monkeypatch.setenv("BRAVE_API_KEY","dummy")
+    attempts=[]
+    def fake(query):
+        attempts.append(query)
+        if query=="fails":
+            raise httpx.ConnectError("test network failure")
+        return [{"title":"Brand"}]
+    monkeypatch.setattr(discovery,"_brave",fake)
+    with discovery._lock:
+        discovery._cache.clear();discovery._calls.clear()
+    with budget_scope(lambda p:reserve_request(engine,main.ProviderBudget,main.ProviderUsage,p,42,"free")) as scope:
+        assert discovery.brave("one")==[{"title":"Brand"}]
+        assert discovery.brave("one")==[{"title":"Brand"}]
+        with pytest.raises(httpx.ConnectError):
+            discovery.brave("fails")
+        assert discovery.brave("blocked")==[]
+        assert "brave" in scope.blocked
+    assert attempts==["one","fails"]
+    with Session(engine) as s:
+        data=main.budget_summary(s,main.ProviderBudget,main.ProviderUsage)
+        assert data["usage"]["brave"]["today"]==2
+        assert data["usage"]["brave"]["estimated_month_inr"]==1
