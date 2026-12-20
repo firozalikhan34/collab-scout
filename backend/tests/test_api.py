@@ -127,3 +127,39 @@ def test_shortlist_and_contact_unlocks(client, monkeypatch):
     assert next(x for x in client.get("/saved-brands",headers=headers).json() if x["brand_id"]==third)["locked"]
     assert client.delete(f"/saved-brands/{third}",headers=headers).status_code==200
     assert len(client.get("/saved-brands",headers=headers).json())==1
+
+
+def test_media_kit_private_draft_and_owned_accounts(client):
+    import main
+    from sqlalchemy.orm import Session
+    def headers(email):
+        result=client.post("/auth/register",json={"email":email,"password":"strong-test-password"})
+        assert result.status_code==201
+        return {"Authorization":"Bearer "+result.json()["access_token"]}
+    first=headers("kit-first@example.com")
+    second=headers("kit-second@example.com")
+    assert client.get("/me/media-kit").status_code in (401,403)
+    assert client.get("/me/media-kit",headers=first).json()["draft"] is None
+    with Session(engine) as s:
+        user=s.scalar(main.select(main.User).where(main.User.email=="kit-first@example.com"))
+        account=main.SocialSnapshot(user_id=user.id,platform="youtube",account_id="channel-one",metrics={"subscribers":100},encrypted_token="private-token")
+        s.add(account);s.commit();aid=account.id
+    draft={"display_name":"Creator One","bio":"Travel stories","theme":"editorial","selected_account_ids":[aid],
+           "social_links":["https://example.com/creator"],"manual_metrics":[{"platform":"facebook","name":"My page","audience":0}],
+           "offerings":[{"service":"Sponsored reel","rate":"INR 5000"}]}
+    assert client.put("/me/media-kit",headers=second,json=draft).status_code==422
+    response=client.put("/me/media-kit",headers=first,json=draft)
+    assert response.status_code==200
+    assert response.json()["draft"]["display_name"]=="Creator One"
+    assert "private-token" not in response.text
+    assert client.get("/me/media-kit",headers=second).json()["draft"] is None
+    assert client.put("/me/media-kit",headers=first,json={**draft,"social_links":["javascript:alert(1)"]}).status_code==422
+    assert client.put("/me/media-kit",headers=first,json={**draft,"manual_metrics":[{"platform":"instagram","audience":-1}]}).status_code==422
+    assert client.put("/me/media-kit",headers=first,json={**draft,"user_id":999}).status_code==422
+    with Session(engine) as s:
+        s.delete(s.get(main.SocialSnapshot,aid));s.commit()
+    assert client.get("/me/media-kit",headers=first).json()["draft"]["selected_account_ids"]==[]
+    assert client.delete("/me/media-kit",headers=second).status_code==200
+    assert client.get("/me/media-kit",headers=first).json()["draft"] is not None
+    assert client.delete("/me/media-kit",headers=first).status_code==200
+    assert client.get("/me/media-kit",headers=first).json()["draft"] is None
