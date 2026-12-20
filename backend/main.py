@@ -10,7 +10,7 @@ from threading import Lock
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import create_engine, String, Integer, JSON, select, DateTime, Text, func, ForeignKey
+from sqlalchemy import create_engine, String, Integer, BigInteger, JSON, select, DateTime, Text, func, ForeignKey
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 from pwdlib import PasswordHash
 import jwt
@@ -104,7 +104,7 @@ class ProviderUsage(Base):
     period: Mapped[str]=mapped_column(String(10),primary_key=True)
     scope: Mapped[str]=mapped_column(String(40),primary_key=True)
     requests: Mapped[int]=mapped_column(Integer,default=0)
-    estimated_milli_inr: Mapped[int]=mapped_column(Integer,default=0)
+    estimated_milli_inr: Mapped[int]=mapped_column(BigInteger,default=0)
 
 class Search(Base):
     __tablename__ = "searches"
@@ -1154,7 +1154,7 @@ def utc_now():
 
 def lock_brand(s,uid,require_approved=True):
     user=s.scalar(select(User).where(User.id==uid,User.account_type=="brand").with_for_update().execution_options(populate_existing=True))
-    profile=s.get(BrandAccountProfile,uid,populate_existing=True)
+    profile=s.scalar(select(BrandAccountProfile).where(BrandAccountProfile.user_id==uid).with_for_update().execution_options(populate_existing=True))
     if not user or not profile: raise HTTPException(404,"Brand profile not found")
     if require_approved and (not user.email_verified or profile.status!="approved"):
         raise HTTPException(403,"Approved brand account required")
@@ -1285,7 +1285,7 @@ def withdraw_application(campaign_id:int,u=Depends(creator),s=Depends(db)):
 def brand_applications(campaign_id:int,offset:int=0,u=Depends(brand_account),s=Depends(db)):
     if not s.scalar(select(Campaign.id).where(Campaign.id==campaign_id,Campaign.brand_user_id==u.id)):
         raise HTTPException(404,"Campaign not found")
-    return [application_view(row) for row in s.scalars(select(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id).order_by(CampaignApplication.created_at.desc()).offset(max(0,offset)).limit(30)) if row.status!="withdrawn"]
+    return [application_view(row) for row in s.scalars(select(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id,CampaignApplication.status!="withdrawn").order_by(CampaignApplication.created_at.desc()).offset(max(0,offset)).limit(30))]
 
 @app.patch("/brand/campaigns/{campaign_id}/applications/{creator_id}")
 def decide_application(campaign_id:int,creator_id:int,body:ApplicationDecision,u=Depends(brand_account),s=Depends(db)):

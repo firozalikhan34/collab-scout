@@ -27,7 +27,7 @@ def upgrade():
     op.create_table("provider_usage",
         sa.Column("provider",sa.String(20),primary_key=True),sa.Column("period",sa.String(10),primary_key=True),
         sa.Column("scope",sa.String(40),primary_key=True),sa.Column("requests",sa.Integer(),nullable=False),
-        sa.Column("estimated_milli_inr",sa.Integer(),nullable=False))
+        sa.Column("estimated_milli_inr",sa.BigInteger(),nullable=False))
     op.bulk_insert(config,[{"id":1,"policy":{
         "brave":{"enabled":True,"daily":20,"monthly":300},
         "overpass":{"enabled":True,"daily":60,"monthly":1000},
