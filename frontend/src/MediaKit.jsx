@@ -8,7 +8,7 @@ import './media-kit.css';
 const themes=[['classic','Forest / classic'],['editorial','Sand / editorial'],['minimal','Ink / minimal']];
 const exampleServices=['Sponsored reel','YouTube integration','Dedicated video','UGC content','Facebook post','Event coverage'];
 function dateLabel(value){if(!value)return '';const date=new Date(value);return Number.isNaN(date.getTime())?'':date.toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'});}
-function KitPreview({kit,accounts}){
+export function KitPreview({kit,accounts,publicView=false}){
   const rows=metricRows(kit,accounts);
   const offerings=kit.offerings.filter(x=>x.service.trim());
   const links=kit.social_links.map(safeLink).filter(Boolean);
@@ -19,7 +19,7 @@ function KitPreview({kit,accounts}){
     {!!offerings.length&&<section><h3>Ways to work together</h3><div className="cs-mk-offers">{offerings.map((o,i)=><div key={i}><strong>{o.service}</strong><span>{o.rate||'On request'}</span></div>)}</div><small>Rates are creator-provided and open to discussion.</small></section>}
     {(kit.contact_email||links.length>0)&&<section><h3>Let’s connect</h3>{kit.contact_email&&<p>{kit.contact_email}</p>}{links.map((url,i)=><p key={i}><a href={url} target="_blank" rel="noreferrer">{url}</a></p>)}</section>}
     {!rows.length&&!kit.bio.trim()&&!offerings.length&&!kit.contact_email&&!links.length&&<p className="cs-mk-placeholder">Add your story, audience and collaboration details to build your media kit.</p>}</div>
-    <footer className="cs-mk-sheet-footer">Created with CollabScout <span>Creator-provided details &amp; selected social snapshots</span></footer>
+    <footer className="cs-mk-sheet-footer">Created with CollabScout <span>{publicView?'Creator-provided public details':'Creator-provided details & selected social snapshots'}</span></footer>
   </article>
 }
 export default function MediaKit({guest=false,me=null,accounts=[],request}){
@@ -98,7 +98,7 @@ export default function MediaKit({guest=false,me=null,accounts=[],request}){
       <fieldset><legend>03 / Collaboration services</legend><p className="cs-mk-help">Set your own prices or leave the rate blank for “On request”.</p><datalist id="cs-mk-services">{exampleServices.map(x=><option key={x} value={x}/>)}</datalist>{kit.offerings.map((o,i)=><div className="cs-mk-repeat" key={i}><div className="cs-mk-repeat-title"><strong>Service {i+1}</strong><button type="button" className="cs-mk-text-button" onClick={()=>removeRow('offerings',i)}>Remove</button></div><div className="cs-mk-fields"><label>Service<input list="cs-mk-services" maxLength={100} value={o.service} onChange={e=>updateRow('offerings',i,'service',e.target.value)} placeholder="Sponsored reel"/></label><label>Rate (optional)<input maxLength={80} value={o.rate} onChange={e=>updateRow('offerings',i,'rate',e.target.value)} placeholder="e.g. ₹5,000"/></label></div></div>)}<button type="button" className="cs-mk-button secondary" disabled={kit.offerings.length>=6} onClick={()=>update('offerings',[...kit.offerings,blankOffering()])}>+ Add service</button></fieldset>
       <fieldset><legend>04 / Public links</legend><p className="cs-mk-help">Only links added here will appear in the PDF.</p>{kit.social_links.map((url,i)=><div className="cs-mk-link-row" key={i}><label>Link {i+1}<input type="url" maxLength={500} value={url} onChange={e=>update('social_links',kit.social_links.map((x,j)=>i===j?e.target.value:x))} placeholder="https://…"/></label><button type="button" className="cs-mk-text-button" onClick={()=>removeRow('social_links',i)}>Remove</button></div>)}<button type="button" className="cs-mk-button secondary" disabled={kit.social_links.length>=10} onClick={()=>update('social_links',[...kit.social_links,''])}>+ Add link</button></fieldset>
       {error&&<p className="cs-mk-error" role="alert">{error}</p>}{notice&&<p className="cs-mk-note" role="status">{notice}</p>}
-      <div className="cs-mk-actions"><button className="cs-mk-button primary" disabled={busy}>{guest?'Continue with a free account':busy?'Saving…':'Save private draft'}</button>{!guest&&<button type="button" className="cs-mk-button secondary" onClick={print}>Print / Save as PDF</button>}</div>
+      <div className="cs-mk-actions"><button className="cs-mk-button primary" disabled={busy}>{guest?'Continue with a free account':busy?'Saving…':'Save private draft'}</button>{!guest&&<><button type="button" className="cs-mk-button secondary" onClick={print}>Print / Save as PDF</button><Link className="cs-mk-button secondary" to="/dashboard/tools/portfolio">Publish portfolio</Link></>}</div>
       {!guest&&savedAt&&<div className="cs-mk-saved"><span>Last saved {dateLabel(savedAt)}</span><button type="button" disabled={busy} className="cs-mk-text-button" onClick={remove}>Delete saved draft</button></div>}
       {guest&&<small>Already registered? Continue with a free account, then select Log in.</small>}
     </form><aside className="cs-mk-preview"><div className="cs-mk-preview-heading"><span>LIVE PREVIEW</span><small>Updates as you type</small></div><KitPreview kit={kit} accounts={accounts}/>{!guest&&<p className="cs-mk-help">Choose “Save as PDF” in your browser print dialog. No paid PDF service is used.</p>}</aside></div>
