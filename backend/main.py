@@ -72,6 +72,40 @@ class CreatorPortfolio(Base):
     options: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
 
+class Campaign(Base):
+    __tablename__="campaigns"
+    id: Mapped[int]=mapped_column(primary_key=True)
+    brand_user_id: Mapped[int]=mapped_column(ForeignKey("users.id",ondelete="CASCADE"),index=True)
+    payload: Mapped[dict]=mapped_column(JSON)
+    niche: Mapped[str]=mapped_column(String(100),index=True)
+    platform: Mapped[str]=mapped_column(String(20))
+    deadline: Mapped[str]=mapped_column(String(10),index=True)
+    status: Mapped[str]=mapped_column(String(20),default="pending",index=True)
+    review_note: Mapped[str]=mapped_column(String(500),default="")
+    updated_at: Mapped[datetime]=mapped_column(DateTime)
+
+class CampaignApplication(Base):
+    __tablename__="campaign_applications"
+    campaign_id: Mapped[int]=mapped_column(ForeignKey("campaigns.id",ondelete="CASCADE"),primary_key=True)
+    creator_id: Mapped[int]=mapped_column(ForeignKey("users.id",ondelete="CASCADE"),primary_key=True,index=True)
+    payload: Mapped[dict]=mapped_column(JSON)
+    status: Mapped[str]=mapped_column(String(20),default="submitted")
+    created_at: Mapped[datetime]=mapped_column(DateTime)
+    updated_at: Mapped[datetime]=mapped_column(DateTime)
+
+class ProviderBudget(Base):
+    __tablename__="provider_budget"
+    id: Mapped[int]=mapped_column(primary_key=True)
+    policy: Mapped[dict]=mapped_column(JSON)
+
+class ProviderUsage(Base):
+    __tablename__="provider_usage"
+    provider: Mapped[str]=mapped_column(String(20),primary_key=True)
+    period: Mapped[str]=mapped_column(String(10),primary_key=True)
+    scope: Mapped[str]=mapped_column(String(40),primary_key=True)
+    requests: Mapped[int]=mapped_column(Integer,default=0)
+    estimated_milli_inr: Mapped[int]=mapped_column(Integer,default=0)
+
 class Search(Base):
     __tablename__ = "searches"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -107,7 +141,7 @@ _rate_buckets={}
 async def security_middleware(request,call_next):
     import time
     path=request.url.path
-    if request.method=="POST" and path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout","/auth/forgot","/auth/resend-verification","/auth/reset","/auth/verify","/admin/brands/discover","/admin/settings/smtp/test"):
+    if request.method=="POST" and (path.endswith("/apply") or path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout","/auth/forgot","/auth/resend-verification","/auth/reset","/auth/verify","/admin/brands/discover","/admin/settings/smtp/test","/brand/campaigns")):
         key=(request.client.host if request.client else "unknown",path)
         now=time.monotonic()
         with _rate_lock:
@@ -212,6 +246,12 @@ def plans():
     return [{"id":"free","price":0,"searches":1,"contacts":2},{"id":"starter","price":449,"searches":5,"contacts":50},{"id":"growth","price":799,"searches":15,"contacts":150},{"id":"professional","price":1499,"searches":40,"contacts":400}]
 
 from discovery import suggest, brave, discover_local, discover_web, web_candidates, NICHES
+from provider_budget import BudgetPolicy,budget_scope,reserve_request,budget_summary
+
+def discovery_budget(u,administrator=False):
+    tier="admin" if administrator else "free" if u.plan=="free" else "paid"
+    uid=u.id
+    return budget_scope(lambda provider:reserve_request(engine,ProviderBudget,ProviderUsage,provider,uid,tier))
 from typing import Literal
 import httpx
 class NicheRequest(BaseModel):
@@ -221,7 +261,8 @@ class NicheRequest(BaseModel):
 def niches(body:NicheRequest,u=Depends(creator)):
     text=body.name+" "+body.link
     try:
-        text+=" "+" ".join(x.get("title","")+" "+x.get("description","") for x in brave(text)[:5])
+        with discovery_budget(u):
+            text+=" "+" ".join(x.get("title","")+" "+x.get("description","") for x in brave(text)[:5])
     except httpx.HTTPError: pass
     return {"suggestions":suggest(text),"all":list(NICHES)}
 class SearchRequest(BaseModel):
@@ -297,24 +338,28 @@ def search(body:SearchRequest,u=Depends(creator),s=Depends(db)):
     if body.region!="worldwide": q=q.where(func.lower(func.trim(Brand.country))==p["country"].strip().lower())
     if body.region=="local": q=q.where(func.lower(func.trim(Brand.city))==p["city"].strip().lower())
     provider_failed=False
-    external_count=lambda: len(list(s.scalars(q.where(Brand.curated.is_(False)).limit(20))))
-    if body.region=="local" and external_count()<20:
-        try:
-            for item in discover_local(p["niche"],p["city"].strip(),p["country"].strip()):
-                upsert_brand(s,item)
-            s.flush()
-        except httpx.HTTPError:
-            provider_failed=True
-    if external_count()<20 and os.getenv("BRAVE_API_KEY"):
-        try:
-            for item in discover_web(p["niche"],p["city"].strip(),p["country"].strip(),body.region):
-                upsert_brand(s,item)
-            s.flush()
-        except httpx.HTTPError:
-            provider_failed=True
+    # Reuse stored contacts first. A sufficient cache avoids all external calls.
+    cached_count=lambda: len(list(s.scalars(q.limit(20))))
+    with discovery_budget(u) as budget:
+        if body.region=="local" and cached_count()<20:
+            try:
+                for item in discover_local(p["niche"],p["city"].strip(),p["country"].strip()):
+                    upsert_brand(s,item)
+                s.flush()
+            except httpx.HTTPError:
+                provider_failed=True
+        if cached_count()<20 and os.getenv("BRAVE_API_KEY"):
+            try:
+                for item in discover_web(p["niche"],p["city"].strip(),p["country"].strip(),body.region):
+                    upsert_brand(s,item)
+                s.flush()
+            except httpx.HTTPError:
+                provider_failed=True
     brands=blended_brands(s,q)
     if not brands:
         if provider_failed: raise HTTPException(503,"Discovery provider unavailable; retry later")
+        if budget.blocked:
+            return {"results":[],"message":"External discovery limit reached; no search credit used. Try again later."}
         return {"results":[],"message":"No sourced contacts found; no search credit used"}
     results=[{"locked":True,"brand_id":b.id} for b in brands[:20]]
     row=Search(user_id=u.id,niche=p["niche"],results=results)
@@ -626,7 +671,9 @@ def admin_discover_brands(body:BrandDiscoveryRequest,u=Depends(admin),s=Depends(
     if not os.getenv("BRAVE_API_KEY"): raise HTTPException(503,"Brave Search API is not configured")
     try:
         query=" ".join((body.query.strip(),body.city.strip(),body.country.strip(),"official business contact email"))
-        return {"results":web_candidates(query,body.niche,body.city.strip(),body.country.strip(),"worldwide")}
+        with discovery_budget(u,administrator=True) as budget:
+            results=web_candidates(query,body.niche,body.city.strip(),body.country.strip(),"worldwide")
+        return {"results":results,"budget_limited":bool(budget.blocked)}
     except httpx.HTTPError:
         raise HTTPException(503,"Brave Search unavailable; retry later")
 
@@ -1028,7 +1075,7 @@ def create_referral_link(u=Depends(creator),s=Depends(db)):
     return referral_summary(s,u)
 
 
-# Brand workspace is isolated from creator tools. No campaign posting until the next phase.
+# Brand workspace is isolated from creator tools.
 def brand_account_view(user,row):
     return {"account_type":user.account_type,"email":user.email,"email_verified":user.email_verified,
             "profile":row.payload if row else None,"status":row.status if row else "draft",
@@ -1082,3 +1129,171 @@ def review_brand_account(user_id:int,body:BrandReviewInput,u=Depends(admin),s=De
     row.updated_at=datetime.now(timezone.utc).replace(tzinfo=None)
     s.commit()
     return {"id":user.id,**brand_account_view(user,row)}
+
+
+@app.get("/admin/api-budget")
+def get_api_budget(u=Depends(admin),s=Depends(db)):
+    data=budget_summary(s,ProviderBudget,ProviderUsage)
+    if data is None: raise HTTPException(503,"Apply the provider budget database migration")
+    return data
+
+@app.put("/admin/api-budget")
+def save_api_budget(body:BudgetPolicy,u=Depends(admin),s=Depends(db)):
+    row=s.scalar(select(ProviderBudget).where(ProviderBudget.id==1).with_for_update())
+    if not row: raise HTTPException(503,"Apply the provider budget database migration")
+    row.policy=body.model_dump(mode="json")
+    s.commit()
+    return budget_summary(s,ProviderBudget,ProviderUsage)
+
+
+# Moderated, direct brand-creator marketplace. No platform payment or escrow.
+from marketplace import CampaignInput,ApplicationInput,CampaignReview,ApplicationDecision,today as campaign_today
+
+def utc_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+def lock_brand(s,uid,require_approved=True):
+    user=s.scalar(select(User).where(User.id==uid,User.account_type=="brand").with_for_update().execution_options(populate_existing=True))
+    profile=s.get(BrandAccountProfile,uid,populate_existing=True)
+    if not user or not profile: raise HTTPException(404,"Brand profile not found")
+    if require_approved and (not user.email_verified or profile.status!="approved"):
+        raise HTTPException(403,"Approved brand account required")
+    return profile
+
+def campaign_view(row,brand,private=False):
+    result={"id":row.id,**row.payload,"brand_name":brand.payload["company_name"],
+            "deadline":row.deadline,"status":row.status,"updated_at":row.updated_at}
+    if private: result["review_note"]=row.review_note
+    return result
+
+def active_campaigns():
+    return select(Campaign,BrandAccountProfile).join(BrandAccountProfile,BrandAccountProfile.user_id==Campaign.brand_user_id).join(User,User.id==Campaign.brand_user_id).where(
+        Campaign.status=="approved",Campaign.deadline>=campaign_today().isoformat(),
+        BrandAccountProfile.status=="approved",User.email_verified.is_(True),User.account_type=="brand")
+
+@app.get("/public/campaigns")
+def public_campaigns(niche:str="",platform:str="",offset:int=0,s=Depends(db)):
+    q=active_campaigns()
+    if niche: q=q.where(Campaign.niche==niche)
+    if platform: q=q.where(Campaign.platform==platform)
+    return [campaign_view(row,brand) for row,brand in s.execute(q.order_by(Campaign.id.desc()).offset(max(0,offset)).limit(30))]
+
+@app.get("/public/campaigns/{campaign_id}")
+def public_campaign(campaign_id:int,s=Depends(db)):
+    result=s.execute(active_campaigns().where(Campaign.id==campaign_id)).first()
+    if not result: raise HTTPException(404,"Campaign unavailable")
+    return campaign_view(*result)
+
+@app.get("/brand/campaigns")
+def brand_campaigns(offset:int=0,u=Depends(brand_account),s=Depends(db)):
+    profile=s.get(BrandAccountProfile,u.id)
+    if not profile: return []
+    rows=s.scalars(select(Campaign).where(Campaign.brand_user_id==u.id).order_by(Campaign.id.desc()).offset(max(0,offset)).limit(30))
+    return [campaign_view(row,profile,True) for row in rows]
+
+@app.post("/brand/campaigns",status_code=201)
+def create_campaign(body:CampaignInput,u=Depends(brand_account),s=Depends(db)):
+    profile=lock_brand(s,u.id)
+    if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
+    count=s.scalar(select(func.count()).select_from(Campaign).where(Campaign.brand_user_id==u.id,Campaign.status.in_(["pending","approved"]),Campaign.deadline>=campaign_today().isoformat()))
+    if count>=10: raise HTTPException(403,"Up to ten open or pending campaigns per brand")
+    row=Campaign(brand_user_id=u.id,payload=body.model_dump(mode="json",exclude={"confirm_public"}),niche=body.niche,platform=body.platform,deadline=body.deadline.isoformat(),status="pending",review_note="",updated_at=utc_now())
+    s.add(row);s.commit();s.refresh(row)
+    return campaign_view(row,profile,True)
+
+def owned_campaign(s,cid,uid):
+    row=s.scalar(select(Campaign).where(Campaign.id==cid,Campaign.brand_user_id==uid).with_for_update().execution_options(populate_existing=True))
+    if not row: raise HTTPException(404,"Campaign not found")
+    return row
+
+@app.put("/brand/campaigns/{campaign_id}")
+def edit_campaign(campaign_id:int,body:CampaignInput,u=Depends(brand_account),s=Depends(db)):
+    profile=lock_brand(s,u.id)
+    row=owned_campaign(s,campaign_id,u.id)
+    if row.status=="closed": raise HTTPException(409,"Closed campaigns cannot be edited")
+    if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
+    if s.scalar(select(func.count()).select_from(CampaignApplication).where(CampaignApplication.campaign_id==row.id)):
+        raise HTTPException(409,"Campaigns with applications cannot be edited; close and create a new campaign")
+    count=s.scalar(select(func.count()).select_from(Campaign).where(Campaign.brand_user_id==u.id,Campaign.id!=row.id,Campaign.status.in_(["pending","approved"]),Campaign.deadline>=campaign_today().isoformat()))
+    if count>=10: raise HTTPException(403,"Up to ten open or pending campaigns per brand")
+    row.payload=body.model_dump(mode="json",exclude={"confirm_public"})
+    row.niche=body.niche;row.platform=body.platform;row.deadline=body.deadline.isoformat()
+    row.status="pending";row.review_note="";row.updated_at=utc_now()
+    s.commit()
+    return campaign_view(row,profile,True)
+
+@app.post("/brand/campaigns/{campaign_id}/close")
+def close_campaign(campaign_id:int,u=Depends(brand_account),s=Depends(db)):
+    profile=lock_brand(s,u.id,False)
+    row=owned_campaign(s,campaign_id,u.id)
+    row.status="closed";row.updated_at=utc_now();s.commit()
+    return campaign_view(row,profile,True)
+
+@app.get("/admin/campaigns")
+def admin_campaigns(status:Literal["all","pending","approved","rejected","closed"]="pending",offset:int=0,u=Depends(admin),s=Depends(db)):
+    q=select(Campaign,BrandAccountProfile).join(BrandAccountProfile,BrandAccountProfile.user_id==Campaign.brand_user_id)
+    if status!="all": q=q.where(Campaign.status==status)
+    return [campaign_view(row,brand,True) for row,brand in s.execute(q.order_by(Campaign.id.desc()).offset(max(0,offset)).limit(30))]
+
+@app.post("/admin/campaigns/{campaign_id}/review")
+def review_campaign(campaign_id:int,body:CampaignReview,u=Depends(admin),s=Depends(db)):
+    owner=s.scalar(select(Campaign.brand_user_id).where(Campaign.id==campaign_id))
+    if owner is None: raise HTTPException(404,"Campaign not found")
+    profile=lock_brand(s,owner,body.decision=="approved")
+    row=owned_campaign(s,campaign_id,owner)
+    if row.status=="closed": raise HTTPException(409,"Closed campaign cannot be reviewed")
+    if body.decision=="approved" and row.deadline<campaign_today().isoformat(): raise HTTPException(409,"Campaign deadline passed")
+    if body.decision=="rejected" and not body.note: raise HTTPException(422,"Enter a reason for rejection")
+    row.status=body.decision;row.review_note=body.note;row.updated_at=utc_now();s.commit()
+    return campaign_view(row,profile,True)
+
+def application_view(row):
+    return {"campaign_id":row.campaign_id,"creator_id":row.creator_id,**row.payload,"status":row.status,
+            "created_at":row.created_at,"updated_at":row.updated_at}
+
+@app.post("/campaigns/{campaign_id}/apply",status_code=201)
+def apply_campaign(campaign_id:int,body:ApplicationInput,u=Depends(creator),s=Depends(db)):
+    if not u.email_verified: raise HTTPException(403,"Verify your email before applying")
+    owner=s.scalar(select(Campaign.brand_user_id).where(Campaign.id==campaign_id))
+    if owner is None: raise HTTPException(404,"Campaign unavailable")
+    lock_brand(s,owner)
+    campaign=owned_campaign(s,campaign_id,owner)
+    if campaign.status!="approved" or campaign.deadline<campaign_today().isoformat():
+        raise HTTPException(409,"Campaign is no longer accepting applications")
+    if s.get(CampaignApplication,(campaign_id,u.id)): raise HTTPException(409,"You already applied to this campaign")
+    if s.scalar(select(func.count()).select_from(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id))>=500:
+        raise HTTPException(409,"Campaign application limit reached")
+    now=utc_now()
+    row=CampaignApplication(campaign_id=campaign_id,creator_id=u.id,payload=body.model_dump(mode="json",exclude={"confirm_share"}),status="submitted",created_at=now,updated_at=now)
+    s.add(row);s.commit()
+    return application_view(row)
+
+@app.get("/me/campaign-applications")
+def my_campaign_applications(offset:int=0,u=Depends(creator),s=Depends(db)):
+    q=select(CampaignApplication,Campaign,BrandAccountProfile).join(Campaign,Campaign.id==CampaignApplication.campaign_id).join(BrandAccountProfile,BrandAccountProfile.user_id==Campaign.brand_user_id).where(CampaignApplication.creator_id==u.id)
+    return [{**application_view(row),"campaign_title":campaign.payload["title"],"brand_name":brand.payload["company_name"]} for row,campaign,brand in s.execute(q.order_by(CampaignApplication.created_at.desc()).offset(max(0,offset)).limit(30))]
+
+@app.post("/campaigns/{campaign_id}/withdraw")
+def withdraw_application(campaign_id:int,u=Depends(creator),s=Depends(db)):
+    row=s.scalar(select(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id,CampaignApplication.creator_id==u.id).with_for_update())
+    if not row: raise HTTPException(404,"Application not found")
+    if row.status not in ("submitted","shortlisted"): raise HTTPException(409,"Only pending applications can be withdrawn")
+    row.status="withdrawn";row.updated_at=utc_now();s.commit()
+    return {"status":"withdrawn"}
+
+@app.get("/brand/campaigns/{campaign_id}/applications")
+def brand_applications(campaign_id:int,offset:int=0,u=Depends(brand_account),s=Depends(db)):
+    if not s.scalar(select(Campaign.id).where(Campaign.id==campaign_id,Campaign.brand_user_id==u.id)):
+        raise HTTPException(404,"Campaign not found")
+    return [application_view(row) for row in s.scalars(select(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id).order_by(CampaignApplication.created_at.desc()).offset(max(0,offset)).limit(30)) if row.status!="withdrawn"]
+
+@app.patch("/brand/campaigns/{campaign_id}/applications/{creator_id}")
+def decide_application(campaign_id:int,creator_id:int,body:ApplicationDecision,u=Depends(brand_account),s=Depends(db)):
+    lock_brand(s,u.id)
+    campaign=owned_campaign(s,campaign_id,u.id)
+    if campaign.status not in ("approved","closed"): raise HTTPException(409,"Campaign is not approved")
+    row=s.scalar(select(CampaignApplication).where(CampaignApplication.campaign_id==campaign_id,CampaignApplication.creator_id==creator_id).with_for_update())
+    if not row: raise HTTPException(404,"Application not found")
+    if row.status not in ("submitted","shortlisted"): raise HTTPException(409,"Application decision is final")
+    row.status=body.status;row.updated_at=utc_now();s.commit()
+    return application_view(row)
