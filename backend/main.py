@@ -1,4 +1,5 @@
 import os
+from typing import Literal
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
@@ -35,6 +36,27 @@ class User(Base):
     email_verified: Mapped[bool]=mapped_column(default=False)
     auth_version: Mapped[int]=mapped_column(default=0)
     paid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    account_type: Mapped[str] = mapped_column(String(20), default="creator")
+    referral_code: Mapped[str | None] = mapped_column(String(32), unique=True, nullable=True)
+    referral_reward_count: Mapped[int] = mapped_column(Integer,default=0)
+    referral_bonus_earned: Mapped[int] = mapped_column(Integer,default=0)
+    referral_bonus_used: Mapped[int] = mapped_column(Integer,default=0)
+
+class CreatorReferral(Base):
+    __tablename__ = "creator_referrals"
+    invitee_id: Mapped[int] = mapped_column(ForeignKey("users.id",ondelete="CASCADE"),primary_key=True)
+    referrer_id: Mapped[int] = mapped_column(ForeignKey("users.id",ondelete="CASCADE"),index=True)
+    status: Mapped[str] = mapped_column(String(20),default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime,default=lambda:datetime.now(timezone.utc).replace(tzinfo=None))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime,nullable=True)
+
+class BrandAccountProfile(Base):
+    __tablename__ = "brand_account_profiles"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id",ondelete="CASCADE"),primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(20),default="pending",index=True)
+    review_note: Mapped[str] = mapped_column(String(500),default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
 class CreatorMediaKit(Base):
     __tablename__ = "creator_media_kits"
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
@@ -119,9 +141,23 @@ def current(auth=Depends(bearer), s=Depends(db)):
         user.plan = "free"
         s.commit()
     return user
+def creator(u=Depends(current)):
+    if u.account_type!="creator": raise HTTPException(403,"Creator account required")
+    return u
+
+def brand_account(u=Depends(current)):
+    if u.account_type!="brand": raise HTTPException(403,"Brand account required")
+    return u
+
+from growth_accounts import REFERRAL_REWARD, REFERRAL_CAP, profile_complete, BrandProfileInput, BrandReviewInput
+
 class Credentials(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8,max_length=128)
+class RegisterCredentials(Credentials):
+    account_type: Literal["creator","brand"]="creator"
+    referral_code: str = Field(default="",max_length=32)
+
 class Profile(BaseModel):
     name: str = Field(min_length=1,max_length=100)
     city: str = Field(min_length=1,max_length=100)
@@ -130,15 +166,19 @@ class Profile(BaseModel):
     social_links: list[str] = Field(max_length=10)
     niche: str = Field(min_length=1,max_length=100)
 def token(user):
-    return {"access_token":jwt.encode({"sub":str(user.id),"ver":user.auth_version,"exp":datetime.now(timezone.utc)+timedelta(hours=12)},secret,algorithm="HS256")}
+    return {"access_token":jwt.encode({"sub":str(user.id),"ver":user.auth_version,"exp":datetime.now(timezone.utc)+timedelta(hours=12)},secret,algorithm="HS256"),"account_type":user.account_type}
 @app.get("/health")
 def health(): return {"status":"ok"}
 @app.post("/auth/register",status_code=201)
-def register(body:Credentials,background_tasks:BackgroundTasks,s=Depends(db)):
+def register(body:RegisterCredentials,background_tasks:BackgroundTasks,s=Depends(db)):
     from sqlalchemy.exc import IntegrityError
-    u=User(email=body.email.lower(),password=passwords.hash(body.password))
+    referrer=lookup_referrer(s,body.referral_code,body.account_type)
+    u=User(email=body.email.lower(),password=passwords.hash(body.password),account_type=body.account_type)
     s.add(u)
-    try: s.commit()
+    try:
+        s.flush()
+        attach_referral(s,u,referrer)
+        s.commit()
     except IntegrityError:
         s.rollback()
         raise HTTPException(409,"Email already registered")
@@ -153,16 +193,18 @@ def login(body:Credentials,s=Depends(db)):
 def me(u=Depends(current),s=Depends(db)):
     try: available=integrations.smtp_ready(integrations.smtp(s))
     except HTTPException: available=False
-    return {"email":u.email,"profile":u.profile,"plan":u.plan,"email_verified":u.email_verified,"email_verification_available":available}
+    return {"email":u.email,"profile":u.profile,"plan":u.plan,"email_verified":u.email_verified,"email_verification_available":available,"account_type":u.account_type,"referral_bonus_remaining":max(0,u.referral_bonus_earned-u.referral_bonus_used)}
 @app.put("/me/profile")
-def profile(body:Profile,u=Depends(current),s=Depends(db)):
+def profile(body:Profile,u=Depends(creator),s=Depends(db)):
     limits={"free":1,"starter":1,"growth":3,"professional":10}
     if len(body.social_links)>limits[u.plan]: raise HTTPException(403,"Social account limit exceeded")
     if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
     for link in body.social_links:
         parsed=urlparse(link)
         if len(link)>500 or parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password: raise HTTPException(422,"Enter valid HTTPS social links")
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
     u.profile=body.model_dump()
+    qualify_referral(s,u)
     s.commit()
     return u.profile
 @app.get("/plans")
@@ -176,7 +218,7 @@ class NicheRequest(BaseModel):
     link: str = Field(max_length=500)
     name: str = Field(default="",max_length=100)
 @app.post("/niches")
-def niches(body:NicheRequest,u=Depends(current)):
+def niches(body:NicheRequest,u=Depends(creator)):
     text=body.name+" "+body.link
     try:
         text+=" "+" ".join(x.get("title","")+" "+x.get("description","") for x in brave(text)[:5])
@@ -199,7 +241,7 @@ def visible(row,s):
         else: results.append({"brand_id":x.get("brand_id"),"name":x.get("name","Brand unavailable"),"locked":True})
     return {"id":row.id,"niche":row.niche,"results":results,"created_at":row.created_at}
 @app.get("/searches")
-def history(u=Depends(current),s=Depends(db)):
+def history(u=Depends(creator),s=Depends(db)):
     return [visible(x,s) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
 def upsert_brand(s,item,curated=False):
     # Preserve existing brand IDs and their user history. Only enrich unknown geography
@@ -240,7 +282,7 @@ def blended_brands(s,q):
 
 
 @app.post("/searches")
-def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
+def search(body:SearchRequest,u=Depends(creator),s=Depends(db)):
     u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
     p=u.profile
     if not p or not p.get("niche"): raise HTTPException(400,"Confirm your niche first")
@@ -308,7 +350,7 @@ def cashfree(method,path,body=None,*,s,mode):
     except (httpx.HTTPError,ValueError):
         raise HTTPException(502,"Cashfree request failed")
 @app.post("/payments/checkout")
-def checkout(body:Checkout,u=Depends(current),s=Depends(db)):
+def checkout(body:Checkout,u=Depends(creator),s=Depends(db)):
     mode=integrations.mode(s)
     order=Payment(id="cs_"+uuid.uuid4().hex,user_id=u.id,plan=body.plan,amount=PRICES[body.plan],gateway_mode=mode)
     s.add(order);s.commit()
@@ -316,7 +358,7 @@ def checkout(body:Checkout,u=Depends(current),s=Depends(db)):
     data=cashfree("POST","/orders",{"order_id":order.id,"order_amount":order.amount,"order_currency":"INR","customer_details":{"customer_id":str(u.id),"customer_email":u.email,"customer_phone":body.phone},"order_meta":{"return_url":origin+"/dashboard?order_id="+order.id}},s=s,mode=mode)
     return {"order_id":order.id,"payment_session_id":data["payment_session_id"],"mode":mode}
 @app.post("/payments/{order_id}/verify")
-def verify_payment(order_id:str,u=Depends(current),s=Depends(db)):
+def verify_payment(order_id:str,u=Depends(creator),s=Depends(db)):
     return reconcile(order_id,s,u.id)
 def reconcile(order_id,s,user_id=None):
     q=select(Payment).where(Payment.id==order_id)
@@ -340,12 +382,12 @@ def reconcile(order_id,s,user_id=None):
     s.commit()
     return {"status":"paid","plan":u.plan,"paid_until":u.paid_until,"mode":"production","entitlement_granted":True}
 @app.get("/payments")
-def payment_history(u=Depends(current),s=Depends(db)):
+def payment_history(u=Depends(creator),s=Depends(db)):
     return [{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status,"mode":p.gateway_mode} for p in s.scalars(select(Payment).where(Payment.user_id==u.id).order_by(Payment.created_at.desc()))]
 
 @app.post("/searches/{search_id}/unlock/{brand_id}")
-def unlock_search(search_id:int,brand_id:int,u=Depends(current),s=Depends(db)):
-    u=s.scalar(select(User).where(User.id==u.id).with_for_update())
+def unlock_search(search_id:int,brand_id:int,u=Depends(creator),s=Depends(db)):
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
     row=s.scalar(select(Search).where(Search.id==search_id,Search.user_id==u.id).with_for_update())
     if not row: raise HTTPException(404,"Search not found")
     if not any(x.get("brand_id")==brand_id for x in row.results): raise HTTPException(404,"Brand not found in search")
@@ -356,7 +398,10 @@ def unlock_search(search_id:int,brand_id:int,u=Depends(current),s=Depends(db)):
     month=datetime.now(timezone.utc).strftime("%Y-%m")
     used={x["brand_id"] for r in rows for x in r.results if not x.get("locked") and x.get("brand_id") and (u.plan=="free" or x.get("unlocked_month",r.created_at.strftime("%Y-%m"))==month)}
     limit={"free":2,"starter":50,"growth":150,"professional":400}[u.plan]
-    if brand_id not in known and len(used)>=limit: raise HTTPException(403,"Contact credit limit reached")
+    if brand_id not in known and len(used)>=limit:
+        if u.referral_bonus_used>=u.referral_bonus_earned:
+            raise HTTPException(403,"Contact credit limit reached")
+        u.referral_bonus_used+=1
     row.results=[{**x,"locked":False,"unlocked_month":month} if x.get("brand_id")==brand_id else x for x in row.results]
     s.commit()
     return visible(row,s)
@@ -368,7 +413,7 @@ class SavedStatusRequest(BaseModel):
 def saved_view(item,brand,unlocked,search_id):
     return {**brand_card(brand,unlocked),"search_id":search_id,"status":item.status,"saved_at":item.created_at,"updated_at":item.updated_at}
 @app.get("/saved-brands")
-def saved_brands(u=Depends(current),s=Depends(db)):
+def saved_brands(u=Depends(creator),s=Depends(db)):
     rows=list(s.scalars(select(SavedBrand).where(SavedBrand.user_id==u.id).order_by(SavedBrand.updated_at.desc())))
     if not rows: return []
     brands={b.id:b for b in s.scalars(select(Brand).where(Brand.id.in_([item.brand_id for item in rows])))}
@@ -377,7 +422,7 @@ def saved_brands(u=Depends(current),s=Depends(db)):
     search_ids={x.get("brand_id"):search.id for search in searches for x in search.results if x.get("brand_id")}
     return [saved_view(item,brands[item.brand_id],item.brand_id in unlocked,search_ids.get(item.brand_id)) for item in rows if item.brand_id in brands]
 @app.post("/saved-brands",status_code=201)
-def save_brand(body:SaveBrandRequest,u=Depends(current),s=Depends(db)):
+def save_brand(body:SaveBrandRequest,u=Depends(creator),s=Depends(db)):
     brand=s.get(Brand,body.brand_id)
     if not brand: raise HTTPException(404,"Brand not found")
     searches=list(s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc())))
@@ -390,7 +435,7 @@ def save_brand(body:SaveBrandRequest,u=Depends(current),s=Depends(db)):
     unlocked=any(not x.get("locked") and x.get("brand_id")==body.brand_id for row in searches for x in row.results)
     return saved_view(item,brand,unlocked,matching_search.id)
 @app.patch("/saved-brands/{brand_id}")
-def update_saved_brand(brand_id:int,body:SavedStatusRequest,u=Depends(current),s=Depends(db)):
+def update_saved_brand(brand_id:int,body:SavedStatusRequest,u=Depends(creator),s=Depends(db)):
     item=s.get(SavedBrand,(u.id,brand_id))
     if not item: raise HTTPException(404,"Saved brand not found")
     item.status=body.status
@@ -398,7 +443,7 @@ def update_saved_brand(brand_id:int,body:SavedStatusRequest,u=Depends(current),s
     s.commit()
     return {"brand_id":brand_id,"status":item.status,"updated_at":item.updated_at}
 @app.delete("/saved-brands/{brand_id}")
-def remove_saved_brand(brand_id:int,u=Depends(current),s=Depends(db)):
+def remove_saved_brand(brand_id:int,u=Depends(creator),s=Depends(db)):
     item=s.get(SavedBrand,(u.id,brand_id))
     if not item: raise HTTPException(404,"Saved brand not found")
     s.delete(item);s.commit()
@@ -410,6 +455,8 @@ from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 class GoogleCredential(BaseModel):
     credential: str = Field(max_length=10000)
+    account_type: Literal["creator","brand"]="creator"
+    referral_code: str = Field(default="",max_length=32)
 class GoogleIdentity(Base):
     __tablename__="google_identities"
     subject: Mapped[str]=mapped_column(String(255),primary_key=True)
@@ -432,11 +479,13 @@ def google_login(body:GoogleCredential,s=Depends(db)):
     if s.scalar(select(User).where(User.email==email)):
         raise HTTPException(409,"Email already registered; use password login")
     from sqlalchemy.exc import IntegrityError
-    u=User(email=email,password="",email_verified=True)
+    referrer=lookup_referrer(s,body.referral_code,body.account_type)
+    u=User(email=email,password="",email_verified=True,account_type=body.account_type)
     s.add(u)
     try:
         s.flush()
         s.add(GoogleIdentity(subject=subject,user_id=u.id))
+        attach_referral(s,u,referrer)
         s.commit()
     except IntegrityError:
         s.rollback()
@@ -480,7 +529,7 @@ def admin_overview(u=Depends(admin),s=Depends(db)):
 
 @app.get("/admin/users")
 def admin_users(offset:int=0,u=Depends(admin),s=Depends(db)):
-    return [{"id":x.id,"email":x.email,"plan":x.plan,"paid_until":x.paid_until} for x in s.scalars(select(User).order_by(User.id.desc()).offset(max(0,offset)).limit(50))]
+    return [{"id":x.id,"email":x.email,"account_type":x.account_type,"plan":x.plan,"paid_until":x.paid_until} for x in s.scalars(select(User).order_by(User.id.desc()).offset(max(0,offset)).limit(50))]
 @app.get("/admin/brands")
 def admin_brands(offset:int=0,u=Depends(admin),s=Depends(db)):
     return [{"id":x.id,"name":x.name,"niche":x.niche,"source":x.source,"city":x.city,"country":x.country,"curated":x.curated} for x in s.scalars(select(Brand).order_by(Brand.id.desc()).offset(max(0,offset)).limit(50))]
@@ -623,7 +672,7 @@ class SocialState(Base):
     provider: Mapped[str]=mapped_column(String(20))
     expires: Mapped[datetime]=mapped_column(DateTime)
 @app.get("/social/config")
-def social_config(u=Depends(current)):
+def social_config(u=Depends(creator)):
     try:
         cipher()
         encryption_missing=[]
@@ -635,7 +684,7 @@ def social_config(u=Depends(current)):
         result[provider]={"ready":not missing,"missing":missing}
     return result
 @app.post("/social/{provider}/connect")
-def social_connect(provider:Literal["youtube","facebook","instagram"],u=Depends(current),s=Depends(db)):
+def social_connect(provider:Literal["youtube","facebook","instagram"],u=Depends(creator),s=Depends(db)):
     cipher()
     nonce=uuid.uuid4().hex
     url=authorization(provider,nonce)
@@ -675,10 +724,10 @@ def social_callback(provider:Literal["youtube","facebook","instagram"],state:str
     except HTTPException:
         return RedirectResponse(target+"?social=failed")
 @app.get("/social")
-def social_list(u=Depends(current),s=Depends(db)):
+def social_list(u=Depends(creator),s=Depends(db)):
     return [{"id":x.id,**x.metrics,"sync_error":x.sync_error} for x in s.scalars(select(SocialSnapshot).where(SocialSnapshot.user_id==u.id))]
 @app.delete("/social/{snapshot_id}")
-def social_delete(snapshot_id:int,u=Depends(current),s=Depends(db)):
+def social_delete(snapshot_id:int,u=Depends(creator),s=Depends(db)):
     x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id))
     if not x: raise HTTPException(404,"Account not found")
     from sqlalchemy import delete
@@ -706,14 +755,14 @@ def sync_social(s,x):
     x.sync_error=None
     record_social(s,x)
 @app.post("/social/{snapshot_id}/refresh")
-def social_refresh(snapshot_id:int,u=Depends(current),s=Depends(db)):
+def social_refresh(snapshot_id:int,u=Depends(creator),s=Depends(db)):
     x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id).with_for_update())
     if not x: raise HTTPException(404,"Account not found")
     if datetime.now(timezone.utc)-datetime.fromisoformat(x.metrics["synced_at"])<timedelta(minutes=15): return {"id":x.id,**x.metrics}
     sync_social(s,x);s.commit()
     return {"id":x.id,**x.metrics}
 @app.get("/social/{snapshot_id}/history")
-def social_history(snapshot_id:int,u=Depends(current),s=Depends(db)):
+def social_history(snapshot_id:int,u=Depends(creator),s=Depends(db)):
     x=s.scalar(select(SocialSnapshot).where(SocialSnapshot.id==snapshot_id,SocialSnapshot.user_id==u.id))
     if not x: raise HTTPException(404,"Account not found")
     return [{"day":h.day,**h.metrics} for h in reversed(list(s.scalars(select(SocialHistory).where(SocialHistory.snapshot_id==x.id).order_by(SocialHistory.day.desc()).limit(90))))]
@@ -776,7 +825,9 @@ def resend_verification(u=Depends(current),s=Depends(db)):
 @app.post("/auth/verify")
 def verify_email(body:ActionRequest,s=Depends(db)):
     u=consume_action(s,body.token,"verify")
-    u.email_verified=True;s.commit()
+    u.email_verified=True
+    qualify_referral(s,u)
+    s.commit()
     return {"status":"verified"}
 @app.post("/auth/forgot")
 def forgot(body:EmailRequest,s=Depends(db)):
@@ -796,7 +847,7 @@ def reset(body:ResetRequest,s=Depends(db)):
 from media_kit import MediaKitInput
 
 @app.get("/me/media-kit")
-def get_media_kit(u=Depends(current),s=Depends(db)):
+def get_media_kit(u=Depends(creator),s=Depends(db)):
     row=s.get(CreatorMediaKit,u.id)
     if row is None:
         return {"draft":None,"updated_at":None}
@@ -806,7 +857,7 @@ def get_media_kit(u=Depends(current),s=Depends(db)):
     return {"draft":data,"updated_at":row.updated_at}
 
 @app.put("/me/media-kit")
-def put_media_kit(body:MediaKitInput,u=Depends(current),s=Depends(db)):
+def put_media_kit(body:MediaKitInput,u=Depends(creator),s=Depends(db)):
     # Serialize concurrent updates for the same creator.
     s.scalar(select(User).where(User.id==u.id).with_for_update())
     owned=set(s.scalars(select(SocialSnapshot.id).where(SocialSnapshot.user_id==u.id)))
@@ -825,7 +876,7 @@ def put_media_kit(body:MediaKitInput,u=Depends(current),s=Depends(db)):
     return {"draft":data,"updated_at":now}
 
 @app.delete("/me/media-kit")
-def delete_media_kit(u=Depends(current),s=Depends(db)):
+def delete_media_kit(u=Depends(creator),s=Depends(db)):
     s.scalar(select(User).where(User.id==u.id).with_for_update())
     row=s.get(CreatorMediaKit,u.id)
     if row:
@@ -851,12 +902,12 @@ def portfolio_owner_response(row):
 
 
 @app.get("/me/portfolio")
-def get_portfolio(u=Depends(current),s=Depends(db)):
+def get_portfolio(u=Depends(creator),s=Depends(db)):
     return portfolio_owner_response(s.get(CreatorPortfolio,u.id))
 
 
 @app.put("/me/portfolio")
-def publish_portfolio(body:PortfolioPublish,u=Depends(current),s=Depends(db)):
+def publish_portfolio(body:PortfolioPublish,u=Depends(creator),s=Depends(db)):
     from sqlalchemy.exc import IntegrityError
     if not body.confirm_public:
         raise HTTPException(422,"Confirm that the selected information will be public")
@@ -889,7 +940,7 @@ def publish_portfolio(body:PortfolioPublish,u=Depends(current),s=Depends(db)):
 
 
 @app.delete("/me/portfolio")
-def unpublish_portfolio(u=Depends(current),s=Depends(db)):
+def unpublish_portfolio(u=Depends(creator),s=Depends(db)):
     s.scalar(select(User).where(User.id==u.id).with_for_update())
     row=s.get(CreatorPortfolio,u.id)
     if row:
@@ -913,3 +964,121 @@ def public_portfolio(slug:str,s=Depends(db)):
         content=jsonable_encoder({"slug":row.slug,"portfolio":row.payload,"updated_at":row.updated_at}),
         headers={"Cache-Control":"no-store","X-Robots-Tag":"noindex"},
     )
+
+
+# Referral links are attached only at creation of a new creator account.
+def lookup_referrer(s,code,account_type):
+    code=code.strip().lower()
+    if not code:
+        return None
+    if account_type!="creator":
+        raise HTTPException(422,"Referral rewards apply only to new creator accounts")
+    uid=s.scalar(select(User.id).where(User.referral_code==code,User.account_type=="creator"))
+    if uid is None:
+        raise HTTPException(422,"Invalid creator referral code")
+    return uid
+
+def attach_referral(s,user,referrer_id):
+    if referrer_id is not None:
+        s.add(CreatorReferral(invitee_id=user.id,referrer_id=referrer_id,status="pending"))
+
+def qualify_referral(s,user):
+    # Caller locks the invitee row before modifying profile or verification.
+    # Every edge points to an existing, older account; the referrer row lock
+    # serializes its cap and bonus balance across concurrent qualifications.
+    if user.account_type!="creator" or not user.email_verified or not profile_complete(user.profile):
+        return
+    relation=s.get(CreatorReferral,user.id)
+    if not relation or relation.status!="pending":
+        return
+    referrer=s.scalar(select(User).where(User.id==relation.referrer_id).with_for_update().execution_options(populate_existing=True))
+    if not referrer or referrer.account_type!="creator" or referrer.id==user.id:
+        return
+    relation.completed_at=datetime.now(timezone.utc).replace(tzinfo=None)
+    if referrer.referral_reward_count>=REFERRAL_CAP:
+        relation.status="capped"
+        return
+    relation.status="rewarded"
+    referrer.referral_reward_count+=1
+    referrer.referral_bonus_earned+=REFERRAL_REWARD
+    user.referral_bonus_earned+=REFERRAL_REWARD
+
+def referral_summary(s,user):
+    outgoing=dict(s.execute(select(CreatorReferral.status,func.count()).where(CreatorReferral.referrer_id==user.id).group_by(CreatorReferral.status)).all())
+    incoming=s.get(CreatorReferral,user.id)
+    return {"code":user.referral_code,"eligible_to_invite":bool(user.email_verified and profile_complete(user.profile)),
+            "reward_contacts":REFERRAL_REWARD,"invite_cap":REFERRAL_CAP,"rewarded_invites":user.referral_reward_count,
+            "pending_invites":outgoing.get("pending",0),"capped_invites":outgoing.get("capped",0),
+            "incoming_status":incoming.status if incoming else None,
+            "earned":user.referral_bonus_earned,"spent":user.referral_bonus_used,
+            "remaining":max(0,user.referral_bonus_earned-user.referral_bonus_used)}
+
+@app.get("/me/referrals")
+def get_referrals(u=Depends(creator),s=Depends(db)):
+    return referral_summary(s,u)
+
+@app.post("/me/referrals/link")
+def create_referral_link(u=Depends(creator),s=Depends(db)):
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
+    if not u.email_verified or not profile_complete(u.profile):
+        raise HTTPException(403,"Verify your email and complete your creator profile with a social link first")
+    if not u.referral_code:
+        u.referral_code=uuid.uuid4().hex
+        s.commit()
+    return referral_summary(s,u)
+
+
+# Brand workspace is isolated from creator tools. No campaign posting until the next phase.
+def brand_account_view(user,row):
+    return {"account_type":user.account_type,"email":user.email,"email_verified":user.email_verified,
+            "profile":row.payload if row else None,"status":row.status if row else "draft",
+            "review_note":row.review_note if row else "","updated_at":row.updated_at if row else None}
+
+@app.get("/brand/profile")
+def get_brand_profile(u=Depends(brand_account),s=Depends(db)):
+    return {**brand_account_view(u,s.get(BrandAccountProfile,u.id)),"niches":list(NICHES)}
+
+@app.put("/brand/profile")
+def submit_brand_profile(body:BrandProfileInput,u=Depends(brand_account),s=Depends(db)):
+    if body.niche not in NICHES:
+        raise HTTPException(422,"Choose a supported niche")
+    u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
+    if not u.email_verified:
+        raise HTTPException(403,"Verify your account email before submitting your business")
+    data=body.model_dump(mode="json")
+    row=s.get(BrandAccountProfile,u.id)
+    if row and row.payload==data and row.status in ("pending","approved"):
+        return brand_account_view(u,row)
+    now=datetime.now(timezone.utc).replace(tzinfo=None)
+    if row:
+        row.payload=data
+        row.status="pending"
+        row.review_note=""
+        row.updated_at=now
+    else:
+        row=BrandAccountProfile(user_id=u.id,payload=data,status="pending",review_note="",updated_at=now)
+        s.add(row)
+    s.commit()
+    return brand_account_view(u,row)
+
+@app.get("/admin/brand-accounts")
+def admin_brand_accounts(offset:int=0,status:Literal["all","pending","approved","rejected"]="pending",u=Depends(admin),s=Depends(db)):
+    q=select(BrandAccountProfile,User).join(User,User.id==BrandAccountProfile.user_id).where(User.account_type=="brand")
+    if status!="all": q=q.where(BrandAccountProfile.status==status)
+    return [{"id":user.id,**brand_account_view(user,row)} for row,user in s.execute(q.order_by(BrandAccountProfile.updated_at.desc(),User.id.desc()).offset(max(0,offset)).limit(50))]
+
+@app.post("/admin/brand-accounts/{user_id}/review")
+def review_brand_account(user_id:int,body:BrandReviewInput,u=Depends(admin),s=Depends(db)):
+    user=s.scalar(select(User).where(User.id==user_id,User.account_type=="brand").with_for_update().execution_options(populate_existing=True))
+    if not user: raise HTTPException(404,"Brand account not found")
+    row=s.get(BrandAccountProfile,user_id)
+    if not row: raise HTTPException(404,"Business profile not submitted")
+    if body.decision=="approved" and not user.email_verified:
+        raise HTTPException(409,"Verify business account email first")
+    if body.decision=="rejected" and not body.note:
+        raise HTTPException(422,"Enter a reason for rejection")
+    row.status=body.decision
+    row.review_note=body.note
+    row.updated_at=datetime.now(timezone.utc).replace(tzinfo=None)
+    s.commit()
+    return {"id":user.id,**brand_account_view(user,row)}

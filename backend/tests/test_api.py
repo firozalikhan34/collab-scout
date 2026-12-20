@@ -230,3 +230,79 @@ def test_auth_rate_limit_remains_enabled(client):
     for _ in range(10):
         assert client.post("/auth/register",json={}).status_code==422
     assert client.post("/auth/register",json={}).status_code==429
+
+
+def test_referral_rewards_and_contact_balance(client,monkeypatch):
+    import main
+    from sqlalchemy.orm import Session
+    monkeypatch.setattr(main,"discover_local",lambda *_:[])
+    monkeypatch.delenv("BRAVE_API_KEY",raising=False)
+    def register(email,**kwargs):
+        r=client.post("/auth/register",json={"email":email,"password":"strong-test-password",**kwargs})
+        assert r.status_code==201,r.text
+        return {"Authorization":"Bearer "+r.json()["access_token"]}
+    def verify(email):
+        with Session(engine) as s:
+            u=s.scalar(main.select(main.User).where(main.User.email==email))
+            u.email_verified=True;s.commit()
+    profile={"name":"Creator","city":"Mumbai","country":"India","language":"English","social_links":["https://example.com/creator"],"niche":"Food & Cooking"}
+    owner=register("ref-owner@example.com")
+    assert client.post("/me/referrals/link",headers=owner).status_code==403
+    verify("ref-owner@example.com")
+    assert client.put("/me/profile",headers=owner,json=profile).status_code==200
+    code=client.post("/me/referrals/link",headers=owner).json()["code"]
+    assert code and client.post("/me/referrals/link",headers=owner).json()["code"]==code
+    assert client.post("/auth/register",json={"email":"invalid@example.com","password":"strong-test-password","referral_code":"invalid"}).status_code==422
+    invited=register("ref-invitee@example.com",referral_code=code)
+    assert client.put("/me/profile",headers=invited,json=profile).status_code==200
+    assert client.get("/me/referrals",headers=invited).json()["incoming_status"]=="pending"
+    verify("ref-invitee@example.com")
+    for _ in range(2):
+        assert client.put("/me/profile",headers=invited,json=profile).status_code==200
+    assert client.get("/me/referrals",headers=owner).json()["remaining"]==2
+    assert client.get("/me/referrals",headers=invited).json()["remaining"]==2
+    with Session(engine) as s:
+        for i in range(5):
+            s.add(main.Brand(name=f"Reward Brand {i}",niche="Food & Cooking",city="Mumbai",country="India",website=f"https://reward{i}.example",email=f"hi@reward{i}.example",phone="",source=f"https://reward{i}.example/contact"))
+        s.commit()
+    search=client.post("/searches",headers=owner,json={"region":"local"}).json()
+    ids=[x["brand_id"] for x in search["results"]]
+    for bid in ids[:4]:
+        assert client.post(f"/searches/{search['id']}/unlock/{bid}",headers=owner).status_code==200
+    assert client.post(f"/searches/{search['id']}/unlock/{ids[3]}",headers=owner).status_code==200
+    assert client.post(f"/searches/{search['id']}/unlock/{ids[4]}",headers=owner).status_code==403
+    summary=client.get("/me/referrals",headers=owner).json()
+    assert summary["spent"]==2 and summary["remaining"]==0 and summary["rewarded_invites"]==1
+    assert client.post("/searches",headers=owner,json={"region":"local"}).status_code==403
+
+def test_brand_registration_review_and_role_separation(client,monkeypatch):
+    import main
+    from sqlalchemy.orm import Session
+    body={"email":"brand-owner@example.com","password":"strong-test-password","account_type":"brand"}
+    r=client.post("/auth/register",json=body)
+    assert r.status_code==201 and r.json()["account_type"]=="brand"
+    headers={"Authorization":"Bearer "+r.json()["access_token"]}
+    assert client.get("/me",headers=headers).json()["account_type"]=="brand"
+    assert client.get("/searches",headers=headers).status_code==403
+    assert client.get("/me/media-kit",headers=headers).status_code==403
+    assert client.get("/me/referrals",headers=headers).status_code==403
+    assert client.get("/social",headers=headers).status_code==403
+    assert client.post("/auth/login",json={"email":body["email"],"password":body["password"]}).json()["account_type"]=="brand"
+    data={"company_name":"Example Company","contact_name":"Business Owner","website":"https://example.com","city":"Indore","country":"India","niche":"Food & Cooking"}
+    assert client.get("/brand/profile",headers=headers).json()["status"]=="draft"
+    assert client.put("/brand/profile",headers=headers,json=data).status_code==403
+    with Session(engine) as s:
+        user=s.scalar(main.select(main.User).where(main.User.email==body["email"]))
+        user.email_verified=True;s.commit();uid=user.id
+    assert client.put("/brand/profile",headers=headers,json={**data,"website":"javascript:alert(1)"}).status_code==422
+    assert client.put("/brand/profile",headers=headers,json=data).json()["status"]=="pending"
+    assert client.get("/admin/brand-accounts",headers=headers).status_code==403
+    other=client.post("/auth/register",json={"email":"creator-only@example.com","password":"strong-test-password"})
+    other_headers={"Authorization":"Bearer "+other.json()["access_token"]}
+    assert client.get("/brand/profile",headers=other_headers).status_code==403
+    monkeypatch.setitem(main.app.dependency_overrides,main.admin,lambda:object())
+    assert client.get("/admin/brand-accounts",headers=headers).json()[0]["id"]==uid
+    assert client.post(f"/admin/brand-accounts/{uid}/review",headers=headers,json={"decision":"rejected"}).status_code==422
+    assert client.post(f"/admin/brand-accounts/{uid}/review",headers=headers,json={"decision":"approved"}).json()["status"]=="approved"
+    assert client.put("/brand/profile",headers=headers,json=data).json()["status"]=="approved"
+    assert client.put("/brand/profile",headers=headers,json={**data,"company_name":"Changed Company"}).json()["status"]=="pending"
