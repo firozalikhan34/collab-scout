@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse
 from urllib.parse import urlparse
 from collections import defaultdict, deque
@@ -9,7 +9,7 @@ from threading import Lock
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import create_engine, String, Integer, JSON, select, DateTime
+from sqlalchemy import create_engine, String, Integer, JSON, select, DateTime, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 from pwdlib import PasswordHash
 import jwt
@@ -19,6 +19,12 @@ if len(secret) < 32:
     raise RuntimeError("JWT_SECRET must be at least 32 characters")
 engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
 class Base(DeclarativeBase): pass
+class IntegrationSetting(Base):
+    __tablename__ = "integration_settings"
+    name: Mapped[str] = mapped_column(String(50), primary_key=True)
+    payload: Mapped[str] = mapped_column(Text)
+from integration_settings import IntegrationStore, deliver_email
+integrations = IntegrationStore(IntegrationSetting)
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -47,6 +53,7 @@ class Brand(Base):
     email: Mapped[str] = mapped_column(String(254), default="")
     phone: Mapped[str] = mapped_column(String(50), default="")
     source: Mapped[str] = mapped_column(String(500))
+    curated: Mapped[bool] = mapped_column(default=False)
     sourced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 class SavedBrand(Base):
     __tablename__ = "saved_brands"
@@ -63,7 +70,7 @@ _rate_buckets={}
 async def security_middleware(request,call_next):
     import time
     path=request.url.path
-    if request.method=="POST" and path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout","/auth/forgot","/auth/resend-verification","/auth/reset","/auth/verify"):
+    if request.method=="POST" and path in ("/auth/login","/auth/register","/auth/google","/niches","/searches","/payments/checkout","/auth/forgot","/auth/resend-verification","/auth/reset","/auth/verify","/admin/brands/discover","/admin/settings/smtp/test"):
         key=(request.client.host if request.client else "unknown",path)
         now=time.monotonic()
         with _rate_lock:
@@ -112,7 +119,7 @@ def token(user):
 @app.get("/health")
 def health(): return {"status":"ok"}
 @app.post("/auth/register",status_code=201)
-def register(body:Credentials,s=Depends(db)):
+def register(body:Credentials,background_tasks:BackgroundTasks,s=Depends(db)):
     from sqlalchemy.exc import IntegrityError
     u=User(email=body.email.lower(),password=passwords.hash(body.password))
     s.add(u)
@@ -120,6 +127,7 @@ def register(body:Credentials,s=Depends(db)):
     except IntegrityError:
         s.rollback()
         raise HTTPException(409,"Email already registered")
+    background_tasks.add_task(send_registration_verification,u.id)
     return token(u)
 @app.post("/auth/login")
 def login(body:Credentials,s=Depends(db)):
@@ -127,7 +135,10 @@ def login(body:Credentials,s=Depends(db)):
     if not u or not u.password or not passwords.verify(body.password,u.password): raise HTTPException(401,"Invalid credentials")
     return token(u)
 @app.get("/me")
-def me(u=Depends(current)): return {"email":u.email,"profile":u.profile,"plan":u.plan,"email_verified":u.email_verified}
+def me(u=Depends(current),s=Depends(db)):
+    try: available=integrations.smtp_ready(integrations.smtp(s))
+    except HTTPException: available=False
+    return {"email":u.email,"profile":u.profile,"plan":u.plan,"email_verified":u.email_verified,"email_verification_available":available}
 @app.put("/me/profile")
 def profile(body:Profile,u=Depends(current),s=Depends(db)):
     limits={"free":1,"starter":1,"growth":3,"professional":10}
@@ -143,7 +154,7 @@ def profile(body:Profile,u=Depends(current),s=Depends(db)):
 def plans():
     return [{"id":"free","price":0,"searches":1,"contacts":2},{"id":"starter","price":449,"searches":5,"contacts":50},{"id":"growth","price":799,"searches":15,"contacts":150},{"id":"professional","price":1499,"searches":40,"contacts":400}]
 
-from discovery import suggest, brave, discover_local, discover_web, NICHES
+from discovery import suggest, brave, discover_local, discover_web, web_candidates, NICHES
 from typing import Literal
 import httpx
 class NicheRequest(BaseModel):
@@ -175,6 +186,44 @@ def visible(row,s):
 @app.get("/searches")
 def history(u=Depends(current),s=Depends(db)):
     return [visible(x,s) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
+def upsert_brand(s,item,curated=False):
+    # Preserve existing brand IDs and their user history. Only enrich unknown geography
+    # from provider evidence; an administrator can explicitly confirm/correct it.
+    q=select(Brand).where(Brand.niche==item["niche"])
+    source_match=(Brand.source==item["source"])
+    contact_match=(Brand.website==item["website"]) & (Brand.email==item["email"])
+    if not item["email"]:
+        contact_match=(Brand.website==item["website"]) & (Brand.phone==item["phone"])
+    if not item["website"]:
+        contact_match=source_match
+    existing=s.scalar(q.where(source_match | contact_match).order_by(Brand.id))
+    if existing:
+        if curated:
+            for key,value in item.items(): setattr(existing,key,value)
+            existing.curated=True
+            existing.sourced_at=datetime.now(timezone.utc).replace(tzinfo=None)
+        elif not existing.curated:
+            if item["country"] and not existing.country:
+                existing.country=item["country"]
+            if item["city"] and not existing.city and existing.country.casefold()==item["country"].casefold():
+                existing.city=item["city"]
+        return existing
+    brand=Brand(**item,curated=curated)
+    s.add(brand)
+    return brand
+
+
+def blended_brands(s,q):
+    # Keep curated entries and externally discovered entries in the same results.
+    curated=list(s.scalars(q.where(Brand.curated.is_(True)).order_by(Brand.id.desc()).limit(20)))
+    external=list(s.scalars(q.where(Brand.curated.is_(False)).order_by(Brand.id.desc()).limit(20)))
+    result=[]
+    for i in range(max(len(curated),len(external))):
+        if i<len(curated): result.append(curated[i])
+        if i<len(external): result.append(external[i])
+    return result[:20]
+
+
 @app.post("/searches")
 def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
     u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
@@ -187,30 +236,29 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
     month=datetime.now(timezone.utc).replace(day=1,hour=0,minute=0,second=0,microsecond=0,tzinfo=None)
     rows=[r for r in all_rows if u.plan=="free" or r.created_at>=month]
     if len(rows)>=max_search: raise HTTPException(403,"Search quota reached")
-    q=select(Brand).where(Brand.niche==p["niche"])
-    if body.region!="worldwide": q=q.where(Brand.country==p["country"])
-    if body.region=="local": q=q.where(Brand.city==p["city"])
-    brands=list(s.scalars(q.limit(200)))
-    if body.region=="local" and len(brands)<20:
+    q=select(Brand).where(Brand.niche==p["niche"]).where((Brand.email!="") | (Brand.phone!=""))
+    if body.region!="worldwide": q=q.where(func.lower(func.trim(Brand.country))==p["country"].strip().lower())
+    if body.region=="local": q=q.where(func.lower(func.trim(Brand.city))==p["city"].strip().lower())
+    provider_failed=False
+    external_count=lambda: len(list(s.scalars(q.where(Brand.curated.is_(False)).limit(20))))
+    if body.region=="local" and external_count()<20:
         try:
-            for item in discover_local(p["niche"],p["city"],p["country"]):
-                if not s.scalar(select(Brand).where(Brand.source==item["source"])):
-                    s.add(Brand(**item))
+            for item in discover_local(p["niche"],p["city"].strip(),p["country"].strip()):
+                upsert_brand(s,item)
             s.flush()
-            brands=list(s.scalars(q.limit(200)))
         except httpx.HTTPError:
-            if not brands: raise HTTPException(503,"Discovery provider unavailable; retry later")
-    if len(brands)<20 and os.getenv("BRAVE_API_KEY"):
+            provider_failed=True
+    if external_count()<20 and os.getenv("BRAVE_API_KEY"):
         try:
-            for item in discover_web(p["niche"],p["city"],p["country"],body.region):
-                if not s.scalar(select(Brand).where(Brand.website==item["website"],Brand.email==item["email"],Brand.niche==item["niche"])):
-                    s.add(Brand(**item))
+            for item in discover_web(p["niche"],p["city"].strip(),p["country"].strip(),body.region):
+                upsert_brand(s,item)
             s.flush()
-            brands=list(s.scalars(q.limit(200)))
         except httpx.HTTPError:
-            if not brands: raise HTTPException(503,"Web discovery unavailable; retry later")
-    brands=[b for b in brands if b.email or b.phone]
-    if not brands: return {"results":[],"message":"No sourced contacts found; no search credit used"}
+            provider_failed=True
+    brands=blended_brands(s,q)
+    if not brands:
+        if provider_failed: raise HTTPException(503,"Discovery provider unavailable; retry later")
+        return {"results":[],"message":"No sourced contacts found; no search credit used"}
     results=[{"locked":True,"brand_id":b.id} for b in brands[:20]]
     row=Search(user_id=u.id,niche=p["niche"],results=results)
     s.add(row);s.commit();s.refresh(row)
@@ -226,16 +274,17 @@ class Payment(Base):
     plan: Mapped[str] = mapped_column(String(20))
     amount: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20), default="pending")
+    gateway_mode: Mapped[str] = mapped_column(String(20), default="sandbox")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 PRICES={"starter":449,"growth":799,"professional":1499}
 class Checkout(BaseModel):
     plan: Literal["starter","growth","professional"]
     phone: str = Field(pattern=r"^[6-9][0-9]{9}$")
-def cashfree(method,path,body=None):
-    cid=os.getenv("CASHFREE_CLIENT_ID")
-    key=os.getenv("CASHFREE_CLIENT_SECRET")
-    if not cid or not key: raise HTTPException(503,"Payment gateway not configured")
-    base="https://api.cashfree.com/pg" if os.getenv("CASHFREE_MODE")=="production" else "https://sandbox.cashfree.com/pg"
+def cashfree(method,path,body=None,*,s,mode):
+    cfg=integrations.cashfree(s,mode)
+    cid,key=cfg.get("client_id"),cfg.get("client_secret")
+    if not cid or not key: raise HTTPException(503,"Payment gateway not configured for "+mode)
+    base="https://api.cashfree.com/pg" if mode=="production" else "https://sandbox.cashfree.com/pg"
     try:
         with httpx.Client(timeout=20) as client:
             r=client.request(method,base+path,json=body,headers={"x-client-id":cid,"x-client-secret":key,"x-api-version":"2023-08-01"})
@@ -245,11 +294,12 @@ def cashfree(method,path,body=None):
         raise HTTPException(502,"Cashfree request failed")
 @app.post("/payments/checkout")
 def checkout(body:Checkout,u=Depends(current),s=Depends(db)):
-    order=Payment(id="cs_"+uuid.uuid4().hex,user_id=u.id,plan=body.plan,amount=PRICES[body.plan])
+    mode=integrations.mode(s)
+    order=Payment(id="cs_"+uuid.uuid4().hex,user_id=u.id,plan=body.plan,amount=PRICES[body.plan],gateway_mode=mode)
     s.add(order);s.commit()
     origin=os.getenv("FRONTEND_ORIGIN","http://localhost:5173").rstrip("/")
-    data=cashfree("POST","/orders",{"order_id":order.id,"order_amount":order.amount,"order_currency":"INR","customer_details":{"customer_id":str(u.id),"customer_email":u.email,"customer_phone":body.phone},"order_meta":{"return_url":origin+"/dashboard?order_id="+order.id}})
-    return {"order_id":order.id,"payment_session_id":data["payment_session_id"],"mode":"production" if os.getenv("CASHFREE_MODE")=="production" else "sandbox"}
+    data=cashfree("POST","/orders",{"order_id":order.id,"order_amount":order.amount,"order_currency":"INR","customer_details":{"customer_id":str(u.id),"customer_email":u.email,"customer_phone":body.phone},"order_meta":{"return_url":origin+"/dashboard?order_id="+order.id}},s=s,mode=mode)
+    return {"order_id":order.id,"payment_session_id":data["payment_session_id"],"mode":mode}
 @app.post("/payments/{order_id}/verify")
 def verify_payment(order_id:str,u=Depends(current),s=Depends(db)):
     return reconcile(order_id,s,u.id)
@@ -259,21 +309,24 @@ def reconcile(order_id,s,user_id=None):
     order=s.scalar(q.with_for_update())
     if order: u=s.get(User,order.user_id)
     if not order: raise HTTPException(404,"Order not found")
-    if order.status=="paid": return {"status":"paid","plan":u.plan}
-    data=cashfree("GET","/orders/"+order.id)
+    if order.status=="paid": return {"status":"paid","plan":u.plan,"mode":order.gateway_mode,"entitlement_granted":order.gateway_mode=="production"}
+    data=cashfree("GET","/orders/"+order.id,s=s,mode=order.gateway_mode)
     if data.get("order_status")!="PAID": return {"status":"pending"}
     if data.get("order_id")!=order.id or data.get("order_currency")!="INR" or Decimal(str(data.get("order_amount")))!=Decimal(order.amount):
         raise HTTPException(409,"Payment details mismatch")
+    if order.gateway_mode=="sandbox":
+        order.status="paid";s.commit()
+        return {"status":"paid","plan":u.plan,"mode":"sandbox","entitlement_granted":False}
     u=s.scalar(select(User).where(User.id==u.id).with_for_update())
     now=datetime.now(timezone.utc).replace(tzinfo=None)
     u.paid_until=max(now,u.paid_until or now)+timedelta(days=30) if u.plan==order.plan else now+timedelta(days=30)
     u.plan=order.plan
     order.status="paid"
     s.commit()
-    return {"status":"paid","plan":u.plan,"paid_until":u.paid_until}
+    return {"status":"paid","plan":u.plan,"paid_until":u.paid_until,"mode":"production","entitlement_granted":True}
 @app.get("/payments")
 def payment_history(u=Depends(current),s=Depends(db)):
-    return [{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).where(Payment.user_id==u.id).order_by(Payment.created_at.desc()))]
+    return [{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status,"mode":p.gateway_mode} for p in s.scalars(select(Payment).where(Payment.user_id==u.id).order_by(Payment.created_at.desc()))]
 
 @app.post("/searches/{search_id}/unlock/{brand_id}")
 def unlock_search(search_id:int,brand_id:int,u=Depends(current),s=Depends(db)):
@@ -377,18 +430,24 @@ def google_login(body:GoogleCredential,s=Depends(db)):
 @app.post("/payments/webhook")
 async def cashfree_webhook(request:Request,s=Depends(db)):
     import json
-    key=os.getenv("CASHFREE_CLIENT_SECRET")
-    if not key: raise HTTPException(503,"Webhook not configured")
     timestamp=request.headers.get("x-webhook-timestamp","")
     signature=request.headers.get("x-webhook-signature","")
     raw=await request.body()
-    expected=base64.b64encode(hmac.new(key.encode(),timestamp.encode()+raw,hashlib.sha256).digest()).decode()
-    if not timestamp or not hmac.compare_digest(signature,expected): raise HTTPException(401,"Invalid signature")
+    if not timestamp or not signature: raise HTTPException(401,"Invalid signature")
+    valid_modes=set()
+    for mode in ("sandbox","production"):
+        key=integrations.cashfree(s,mode).get("client_secret")
+        if key:
+            expected=base64.b64encode(hmac.new(key.encode(),timestamp.encode()+raw,hashlib.sha256).digest()).decode()
+            if hmac.compare_digest(signature,expected): valid_modes.add(mode)
+    if not valid_modes: raise HTTPException(401,"Invalid signature")
     try: event=json.loads(raw)
     except ValueError: raise HTTPException(400,"Invalid payload")
     if event.get("type")!="PAYMENT_SUCCESS_WEBHOOK": return {"status":"ignored"}
     order_id=event.get("data",{}).get("order",{}).get("order_id")
     if not order_id: raise HTTPException(400,"Missing order")
+    order=s.get(Payment,order_id)
+    if not order or order.gateway_mode not in valid_modes: raise HTTPException(401,"Invalid order or signature")
     return reconcile(order_id,s)
 def admin(u=Depends(current),s=Depends(db)):
     allowed={x.strip().lower() for x in os.getenv("ADMIN_EMAILS","").split(",") if x.strip()}
@@ -402,20 +461,134 @@ def admin_overview(u=Depends(admin),s=Depends(db)):
     from sqlalchemy import func
     if not s.scalar(select(GoogleIdentity).where(GoogleIdentity.user_id==u.id)):
         raise HTTPException(403,"Verified administrator identity required")
-    return {"users":s.scalar(select(func.count()).select_from(User)),"brands":s.scalar(select(func.count()).select_from(Brand)),"searches":s.scalar(select(func.count()).select_from(Search)),"paid_orders":s.scalar(select(func.count()).select_from(Payment).where(Payment.status=="paid")),"revenue_inr":s.scalar(select(func.coalesce(func.sum(Payment.amount),0)).where(Payment.status=="paid")),"recent_payments":[{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).order_by(Payment.created_at.desc()).limit(50))]}
+    return {"users":s.scalar(select(func.count()).select_from(User)),"brands":s.scalar(select(func.count()).select_from(Brand)),"searches":s.scalar(select(func.count()).select_from(Search)),"paid_orders":s.scalar(select(func.count()).select_from(Payment).where(Payment.status=="paid",Payment.gateway_mode=="production")),"revenue_inr":s.scalar(select(func.coalesce(func.sum(Payment.amount),0)).where(Payment.status=="paid",Payment.gateway_mode=="production")),"recent_payments":[{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status,"mode":p.gateway_mode} for p in s.scalars(select(Payment).order_by(Payment.created_at.desc()).limit(50))]}
 
 @app.get("/admin/users")
 def admin_users(offset:int=0,u=Depends(admin),s=Depends(db)):
     return [{"id":x.id,"email":x.email,"plan":x.plan,"paid_until":x.paid_until} for x in s.scalars(select(User).order_by(User.id.desc()).offset(max(0,offset)).limit(50))]
 @app.get("/admin/brands")
 def admin_brands(offset:int=0,u=Depends(admin),s=Depends(db)):
-    return [{"id":x.id,"name":x.name,"niche":x.niche,"source":x.source,"city":x.city,"country":x.country} for x in s.scalars(select(Brand).order_by(Brand.id.desc()).offset(max(0,offset)).limit(50))]
+    return [{"id":x.id,"name":x.name,"niche":x.niche,"source":x.source,"city":x.city,"country":x.country,"curated":x.curated} for x in s.scalars(select(Brand).order_by(Brand.id.desc()).offset(max(0,offset)).limit(50))]
 @app.get("/admin/searches")
 def admin_searches(offset:int=0,u=Depends(admin),s=Depends(db)):
     return [{"id":x.id,"user_id":x.user_id,"niche":x.niche,"created_at":x.created_at,"count":len(x.results)} for x in s.scalars(select(Search).order_by(Search.id.desc()).offset(max(0,offset)).limit(50))]
 @app.post("/admin/payments/{order_id}/reconcile")
 def admin_reconcile(order_id:str,u=Depends(admin),s=Depends(db)):
     return reconcile(order_id,s)
+
+class CashfreeSettings(BaseModel):
+    mode: Literal["sandbox","production"]
+    client_id: str = Field(default="",max_length=500)
+    client_secret: str = Field(default="",max_length=500)
+    activate: bool = False
+
+
+class SMTPSettings(BaseModel):
+    host: str = Field(min_length=1,max_length=253,pattern=r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+    port: int = Field(ge=1,le=65535)
+    username: str = Field(default="",max_length=254)
+    password: str = Field(default="",max_length=1000)
+    from_email: EmailStr
+    security: Literal["starttls","ssl"]="starttls"
+
+
+@app.get("/admin/settings")
+def admin_settings(u=Depends(admin),s=Depends(db)):
+    return {**integrations.summary(s),"niches":list(NICHES)}
+
+
+@app.put("/admin/settings/cashfree")
+def admin_cashfree(body:CashfreeSettings,u=Depends(admin),s=Depends(db)):
+    old=integrations.cashfree(s,body.mode)
+    cfg={"client_id":body.client_id.strip() or old.get("client_id",""),
+         "client_secret":body.client_secret.strip() or old.get("client_secret","")}
+    if not all(cfg.values()): raise HTTPException(422,"Both Cashfree credentials are required")
+    integrations.save(s,"cashfree_"+body.mode,cfg)
+    if body.activate: integrations.save(s,"cashfree_active",{"mode":body.mode})
+    s.commit()
+    return integrations.summary(s)
+
+
+@app.put("/admin/settings/smtp")
+def admin_smtp(body:SMTPSettings,u=Depends(admin),s=Depends(db)):
+    old=integrations.smtp(s)
+    cfg=body.model_dump()
+    cfg["host"]=cfg["host"].lower()
+    cfg["username"]=cfg["username"].strip()
+    if cfg["username"] and not cfg["password"]:
+        if cfg["username"]==old.get("username"): cfg["password"]=old.get("password","")
+    if not cfg["username"]: cfg["password"]=""
+    if not integrations.smtp_ready(cfg): raise HTTPException(422,"SMTP password is required for the configured username")
+    integrations.save(s,"smtp",cfg)
+    s.commit()
+    return integrations.summary(s)
+
+
+@app.post("/admin/settings/smtp/test")
+def admin_smtp_test(u=Depends(admin),s=Depends(db)):
+    cfg=integrations.smtp(s)
+    if not integrations.smtp_ready(cfg): raise HTTPException(503,"Email delivery not configured")
+    msg=EmailMessage()
+    msg["From"]=cfg["from_email"]
+    msg["To"]=u.email
+    msg["Subject"]="CollabScout SMTP test"
+    msg.set_content("This message confirms that your CollabScout SMTP configuration can send email.")
+    deliver_email(cfg,msg)
+    return {"status":"Test email sent to your administrator email address"}
+
+
+class BrandDiscoveryRequest(BaseModel):
+    query: str=Field(min_length=2,max_length=200)
+    niche: str=Field(min_length=1,max_length=100)
+    city: str=Field(default="",max_length=100)
+    country: str=Field(default="",max_length=100)
+
+
+class AdminBrandInput(BaseModel):
+    name: str=Field(min_length=1,max_length=200)
+    niche: str=Field(min_length=1,max_length=100)
+    city: str=Field(default="",max_length=100)
+    country: str=Field(default="",max_length=100)
+    website: str=Field(default="",max_length=500)
+    email: EmailStr | Literal[""]=""
+    phone: str=Field(default="",max_length=50)
+    source: str=Field(min_length=1,max_length=500)
+    location_confirmed: bool=False
+
+
+@app.post("/admin/brands/discover")
+def admin_discover_brands(body:BrandDiscoveryRequest,u=Depends(admin),s=Depends(db)):
+    if body.niche not in NICHES: raise HTTPException(422,"Choose a supported niche")
+    if not os.getenv("BRAVE_API_KEY"): raise HTTPException(503,"Brave Search API is not configured")
+    try:
+        query=" ".join((body.query.strip(),body.city.strip(),body.country.strip(),"official business contact email"))
+        return {"results":web_candidates(query,body.niche,body.city.strip(),body.country.strip(),"worldwide")}
+    except httpx.HTTPError:
+        raise HTTPException(503,"Brave Search unavailable; retry later")
+
+
+@app.post("/admin/brands",status_code=201)
+def admin_add_brand(body:AdminBrandInput,u=Depends(admin),s=Depends(db)):
+    item={k:v.strip() for k,v in body.model_dump(exclude={"location_confirmed"}).items()}
+    if not item["name"] or item["niche"] not in NICHES: raise HTTPException(422,"Name and supported niche are required")
+    if not item["email"] and not item["phone"]: raise HTTPException(422,"At least one public business contact is required")
+    if item["city"] and not item["country"]: raise HTTPException(422,"Country is required with city")
+    if (item["city"] or item["country"]) and not body.location_confirmed:
+        raise HTTPException(422,"Confirm the location against a public source")
+    for value in (item["source"],item["website"]):
+        if not value and value==item["website"]: continue
+        try:
+            parsed=urlparse(value)
+            if parsed.scheme not in ("http","https") or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422,"Enter public HTTP(S) source and website URLs")
+    if not item["source"]: raise HTTPException(422,"Public source URL is required")
+    item["email"]=item["email"].lower()
+    brand=upsert_brand(s,item,curated=True)
+    s.commit();s.refresh(brand)
+    return {**brand_card(brand,True),"curated":True}
+
 
 from social_analytics import authorization, exchange, accounts, seal, unseal, refresh_access, cipher, missing_config
 from fastapi.responses import RedirectResponse
@@ -546,24 +719,34 @@ class ResetRequest(ActionRequest):
     password: str=Field(min_length=8,max_length=128)
 def send_action(s,u,purpose):
     from sqlalchemy import delete
-    host=os.getenv("SMTP_HOST")
-    if not host: raise HTTPException(503,"Email delivery not configured")
+    cfg=integrations.smtp(s)
+    if not integrations.smtp_ready(cfg): raise HTTPException(503,"Email delivery not configured")
     raw=secrets.token_urlsafe(32)
     s.execute(delete(EmailAction).where(EmailAction.user_id==u.id,EmailAction.purpose==purpose))
     s.add(EmailAction(digest=hashlib.sha256(raw.encode()).hexdigest(),user_id=u.id,purpose=purpose,expires=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(minutes=30)))
     s.commit()
     url=os.getenv("FRONTEND_ORIGIN","http://localhost:5173").rstrip("/")+"/"+("reset-password" if purpose=="reset" else "verify-email")+"#"+raw
     msg=EmailMessage()
-    msg["From"]=os.environ["SMTP_FROM"]
+    msg["From"]=cfg["from_email"]
     msg["To"]=u.email
     msg["Subject"]="CollabScout: "+("Reset password" if purpose=="reset" else "Verify email")
     msg.set_content("Open this link within 30 minutes: "+url+"\nIgnore this email if you did not request it.")
-    try:
-        with smtplib.SMTP(host,int(os.getenv("SMTP_PORT","587")),timeout=15) as smtp:
-            smtp.starttls()
-            if os.getenv("SMTP_USER"): smtp.login(os.environ["SMTP_USER"],os.environ["SMTP_PASSWORD"])
-            smtp.send_message(msg)
-    except (OSError,smtplib.SMTPException): raise HTTPException(503,"Email delivery unavailable")
+    deliver_email(cfg,msg)
+
+
+def send_registration_verification(user_id):
+    # Registration succeeds even if mail is temporarily unavailable; resend is available.
+    import logging
+    with Session(engine) as s:
+        try:
+            u=s.get(User,user_id)
+            if u and not u.email_verified and integrations.smtp_ready(integrations.smtp(s)):
+                send_action(s,u,"verify")
+        except Exception:
+            s.rollback()
+            logging.getLogger(__name__).warning("Registration verification email could not be delivered")
+
+
 def consume_action(s,raw,purpose):
     row=s.scalar(select(EmailAction).where(EmailAction.digest==hashlib.sha256(raw.encode()).hexdigest()).with_for_update())
     if not row or row.purpose!=purpose or row.expires<datetime.now(timezone.utc).replace(tzinfo=None): raise HTTPException(400,"Invalid or expired link")
@@ -573,16 +756,13 @@ def consume_action(s,raw,purpose):
     return u
 @app.post("/auth/resend-verification")
 def resend_verification(u=Depends(current),s=Depends(db)):
-    # Email verification is paused. Restore the send_action call when it is enabled.
-    # if not u.email_verified: send_action(s,u,"verify")
-    return {"status":"disabled"}
+    if not u.email_verified: send_action(s,u,"verify")
+    return {"status":"verified" if u.email_verified else "sent"}
 @app.post("/auth/verify")
 def verify_email(body:ActionRequest,s=Depends(db)):
-    # Email verification is paused. Keep the old flow here for later reactivation.
-    # u=consume_action(s,body.token,"verify")
-    # u.email_verified=True;s.commit()
-    # return {"status":"verified"}
-    raise HTTPException(410,"Email verification is currently disabled")
+    u=consume_action(s,body.token,"verify")
+    u.email_verified=True;s.commit()
+    return {"status":"verified"}
 @app.post("/auth/forgot")
 def forgot(body:EmailRequest,s=Depends(db)):
     u=s.scalar(select(User).where(User.email==body.email.lower()))

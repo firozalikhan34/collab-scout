@@ -65,26 +65,64 @@ def discover_local(niche,city,country):
         results.append(dict(name=t["name"][:200],niche=niche,city=city,country=country,email=email[:254],phone=phone[:50],website=website[:500],source=f'https://www.openstreetmap.org/{e["type"]}/{e["id"]}'))
     return results
 
-# Search-index contact discovery: only explicit business contacts in public snippets.
+# Only explicit geography in provider evidence is retained. A query location is not evidence.
+def geography(item, city, country):
+    def contains(text, value):
+        return bool(value and re.search(r"(?<!\w)" + re.escape(value.strip()) + r"(?!\w)", text, re.I))
+    location = item.get("location")
+    structured = location if isinstance(location, dict) else {}
+    evidence = " ".join(str(x or "") for x in (
+        item.get("title"), item.get("description"), item.get("address"),
+        structured.get("address"), structured.get("city"), structured.get("country"),
+        " ".join(str(x) for x in (item.get("extra_snippets") or []) if isinstance(x, str)),
+    ))
+    confirmed_country = country.strip() if contains(evidence, country) else ""
+    confirmed_city = city.strip() if confirmed_country and contains(evidence, city) else ""
+    return confirmed_city, confirmed_country
+
+
+def web_candidates(query, niche, city="", country="", region="worldwide"):
+    results=[]
+    seen=set()
+    for item in brave(query):
+        url=item.get("url","")
+        try:
+            parsed=urlparse(url)
+            if parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password: continue
+        except ValueError:
+            continue
+        if any(parsed.hostname==d or parsed.hostname.endswith("."+d) for d in ["facebook.com","instagram.com","linkedin.com","youtube.com","yelp.com","justdial.com"]): continue
+        located_city,located_country=geography(item,city,country)
+        if region=="national" and not located_country: continue
+        if region=="local" and not (located_city and located_country): continue
+        snippet=str(item.get("description") or "")
+        emails=re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",snippet)
+        host=parsed.hostname.removeprefix("www.")
+        emails=[e.lower() for e in emails if e.split("@")[-1].lower()==host or host.endswith("."+e.split("@")[-1].lower())]
+        if not emails:
+            extracted=extract_contacts(url)
+            if not extracted: continue
+            emails=[extracted[0][0]]
+            url=extracted[0][1]
+        key=(host,emails[0])
+        if key in seen: continue
+        seen.add(key)
+        results.append(dict(name=str(item.get("title") or host)[:200],niche=niche,city=located_city[:100],country=located_country[:100],website=("https://"+parsed.hostname)[:500],email=emails[0][:254],phone="",source=url[:500]))
+        if len(results)>=20: break
+    return results
+
+
 def discover_web(niche, city, country, region):
     location = city+" "+country if region=="local" else country if region=="national" else ""
     results=[]
+    seen=set()
     for term in NICHES.get(niche,[niche])[:3]:
-        for item in brave(f'{term} business official contact email {location}'):
-            url=item.get("url","")
-            parsed=urlparse(url)
-            if parsed.scheme!="https" or not parsed.hostname: continue
-            if any(parsed.hostname==d or parsed.hostname.endswith("."+d) for d in ["facebook.com","instagram.com","linkedin.com","youtube.com","yelp.com","justdial.com"]): continue
-            snippet=item.get("description","")
-            emails=re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",snippet)
-            host=parsed.hostname.removeprefix("www.")
-            emails=[e for e in emails if e.split("@")[-1].lower()==host or host.endswith("."+e.split("@")[-1].lower())]
-            if not emails:
-                extracted=extract_contacts(url)
-                if not extracted: continue
-                emails=[extracted[0][0]]
-                url=extracted[0][1]
-            results.append(dict(name=item.get("title",host)[:200],niche=niche,city="",country="",website=("https://"+parsed.hostname)[:500],email=emails[0][:254],phone="",source=url[:500]))
+        for item in web_candidates(f"{term} business official contact email {location}",niche,city,country,region):
+            key=(item["website"],item["email"])
+            if key not in seen:
+                seen.add(key)
+                results.append(item)
+            if len(results)>=30: return results
     return results
 
 class ContactParser(HTMLParser):
