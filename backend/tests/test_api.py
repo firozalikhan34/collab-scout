@@ -306,3 +306,120 @@ def test_brand_registration_review_and_role_separation(client,monkeypatch):
     assert client.post(f"/admin/brand-accounts/{uid}/review",headers=headers,json={"decision":"approved"}).json()["status"]=="approved"
     assert client.put("/brand/profile",headers=headers,json=data).json()["status"]=="approved"
     assert client.put("/brand/profile",headers=headers,json={**data,"company_name":"Changed Company"}).json()["status"]=="pending"
+
+
+def test_persistent_provider_budget(client,monkeypatch):
+    import main,discovery
+    from provider_budget import DEFAULT_POLICY,reserve_request,budget_scope
+    from sqlalchemy.orm import Session
+    from copy import deepcopy
+    policy=deepcopy(DEFAULT_POLICY)
+    policy["brave"].update(daily=3,monthly=4)
+    policy["free_daily"]=1
+    policy["monthly_budget_inr"]=1
+    policy["brave_inr_per_1000"]=500
+    with Session(engine) as s:
+        s.add(main.ProviderBudget(id=1,policy=policy));s.commit()
+    def reserve(provider,uid=1,tier="free"):
+        return reserve_request(engine,main.ProviderBudget,main.ProviderUsage,provider,uid,tier)
+    assert reserve("brave",1)
+    assert not reserve("brave",1)
+    assert reserve("brave",2)
+    assert not reserve("brave",3,"admin")
+    assert not reserve("crawler",3,"admin")
+    monkeypatch.setenv("BRAVE_API_KEY","dummy")
+    monkeypatch.setattr(discovery,"_brave",lambda q:[{"title":"cached"}])
+    with discovery._lock:
+        discovery._cache.clear();discovery._calls.clear()
+        discovery._cache["cached-only"]=(discovery.time.monotonic(),[{"title":"cached"}])
+    with budget_scope(lambda provider:reserve(provider,3,"admin")) as scope:
+        assert discovery.brave("cached-only")==[{"title":"cached"}]
+        assert discovery.brave("uncached")==[]
+        assert "brave" in scope.blocked
+    assert client.get("/admin/api-budget").status_code in (401,403)
+    monkeypatch.setitem(main.app.dependency_overrides,main.admin,lambda:object())
+    data=client.get("/admin/api-budget").json()
+    assert data["usage"]["brave"]["month"]==2 and data["usage"]["brave"]["estimated_month_inr"]==1
+    assert client.put("/admin/api-budget",json={**policy,"monthly_budget_inr":2}).status_code==200
+    assert reserve("brave",3,"admin")
+    assert not reserve("brave",4,"admin")
+
+def test_campaign_marketplace_privacy_and_lifecycle(client,monkeypatch):
+    import main
+    from datetime import datetime,timezone,timedelta
+    from sqlalchemy.orm import Session
+    def register(email,role):
+        r=client.post("/auth/register",json={"email":email,"password":"strong-test-password","account_type":role})
+        assert r.status_code==201
+        with Session(engine) as s:
+            u=s.scalar(main.select(main.User).where(main.User.email==email));u.email_verified=True;s.commit();uid=u.id
+        return {"Authorization":"Bearer "+r.json()["access_token"]},uid
+    brand,bid=register("market-brand@example.com","brand")
+    other,oid=register("market-other@example.com","brand")
+    creator,cid=register("market-creator@example.com","creator")
+    stranger,sid=register("market-stranger@example.com","creator")
+    p={"company_name":"Market Company","contact_name":"Private Owner","website":"https://example.com","city":"Indore","country":"India","niche":"Food & Cooking"}
+    for headers in (brand,other):
+        assert client.put("/brand/profile",headers=headers,json=p).status_code==200
+    campaign={"title":"Food creator collaboration","niche":"Food & Cooking","platform":"instagram","location":"India","description":"Create an original recipe reel for our upcoming product launch.","deliverables":"One sponsored reel","budget_min":1000,"budget_max":3000,"deadline":(datetime.now(timezone.utc).date()+timedelta(days=10)).isoformat(),"confirm_public":True}
+    assert client.post("/brand/campaigns",headers=brand,json=campaign).status_code==403
+    assert client.post("/brand/campaigns",headers=creator,json=campaign).status_code==403
+    monkeypatch.setitem(main.app.dependency_overrides,main.admin,lambda:object())
+    assert client.post(f"/admin/brand-accounts/{bid}/review",json={"decision":"approved"}).status_code==200
+    assert client.post(f"/admin/brand-accounts/{oid}/review",json={"decision":"approved"}).status_code==200
+    r=client.post("/brand/campaigns",headers=brand,json=campaign)
+    assert r.status_code==201,r.text
+    campaign_id=r.json()["id"]
+    assert client.get("/public/campaigns").json()==[]
+    assert client.post(f"/admin/campaigns/{campaign_id}/review",json={"decision":"approved"}).status_code==200
+    public=client.get("/public/campaigns")
+    assert len(public.json())==1 and "Private Owner" not in public.text and "market-brand@example.com" not in public.text
+    application={"creator_name":"Creator","contact_email":"business@example.com","pitch":"I can make an original recipe video.","portfolio_url":"https://example.com/creator","quote_inr":2000,"confirm_share":True}
+    assert client.post(f"/campaigns/{campaign_id}/apply",headers=creator,json={**application,"confirm_share":False}).status_code==422
+    assert client.post(f"/campaigns/{campaign_id}/apply",headers=creator,json=application).status_code==201
+    assert client.post(f"/campaigns/{campaign_id}/apply",headers=creator,json=application).status_code==409
+    assert client.get("/me/campaign-applications",headers=stranger).json()==[]
+    assert client.get(f"/brand/campaigns/{campaign_id}/applications",headers=other).status_code==404
+    assert client.get(f"/brand/campaigns/{campaign_id}/applications",headers=brand).json()[0]["contact_email"]=="business@example.com"
+    assert client.put(f"/brand/campaigns/{campaign_id}",headers=brand,json=campaign).status_code==409
+    assert client.patch(f"/brand/campaigns/{campaign_id}/applications/{cid}",headers=other,json={"status":"accepted"}).status_code==404
+    assert client.patch(f"/brand/campaigns/{campaign_id}/applications/{cid}",headers=brand,json={"status":"shortlisted"}).status_code==200
+    assert client.post(f"/campaigns/{campaign_id}/withdraw",headers=creator).status_code==200
+    assert client.get(f"/brand/campaigns/{campaign_id}/applications",headers=brand).json()==[]
+    assert client.patch(f"/brand/campaigns/{campaign_id}/applications/{cid}",headers=brand,json={"status":"accepted"}).status_code==409
+    assert client.post(f"/brand/campaigns/{campaign_id}/close",headers=brand).status_code==200
+    assert client.get(f"/public/campaigns/{campaign_id}").status_code==404
+    assert client.post(f"/campaigns/{campaign_id}/apply",headers=stranger,json=application).status_code==409
+
+
+def test_budget_counts_outbound_attempt_and_not_cache(client,monkeypatch):
+    import main,discovery,httpx
+    from provider_budget import DEFAULT_POLICY,reserve_request,budget_scope
+    from sqlalchemy.orm import Session
+    from copy import deepcopy
+    policy=deepcopy(DEFAULT_POLICY)
+    policy["brave"].update(daily=2,monthly=2)
+    with Session(engine) as s:
+        s.add(main.ProviderBudget(id=1,policy=policy));s.commit()
+    monkeypatch.setenv("BRAVE_API_KEY","dummy")
+    attempts=[]
+    def fake(query):
+        attempts.append(query)
+        if query=="fails":
+            raise httpx.ConnectError("test network failure")
+        return [{"title":"Brand"}]
+    monkeypatch.setattr(discovery,"_brave",fake)
+    with discovery._lock:
+        discovery._cache.clear();discovery._calls.clear()
+    with budget_scope(lambda p:reserve_request(engine,main.ProviderBudget,main.ProviderUsage,p,42,"free")) as scope:
+        assert discovery.brave("one")==[{"title":"Brand"}]
+        assert discovery.brave("one")==[{"title":"Brand"}]
+        with pytest.raises(httpx.ConnectError):
+            discovery.brave("fails")
+        assert discovery.brave("blocked")==[]
+        assert "brave" in scope.blocked
+    assert attempts==["one","fails"]
+    with Session(engine) as s:
+        data=main.budget_summary(s,main.ProviderBudget,main.ProviderUsage)
+        assert data["usage"]["brave"]["today"]==2
+        assert data["usage"]["brave"]["estimated_month_inr"]==1

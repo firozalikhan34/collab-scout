@@ -1,0 +1,16 @@
+/* Scoped extensions for marketplace and free tool screens. */
+.cs-market-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0}
+.cs-market-card{display:flex;flex-direction:column;gap:9px}
+.cs-market-card p,.cs-market-card h2{margin:0}
+.cs-market-budget{font-size:clamp(22px,3vw,34px);font-weight:800;color:#224832;overflow-wrap:anywhere}
+.cs-market-preline{white-space:pre-wrap;overflow-wrap:anywhere}
+.cs-market-filter{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.cs-market-section{margin-top:24px}
+.cs-market-list-item{border-top:1px solid #dfe8dd;padding:15px 0}
+.cs-market-disclaimer{font-size:12px!important;margin-top:24px}
+.cs-growth .cs-market-check{flex-direction:row;align-items:flex-start;gap:9px;line-height:1.5}
+.cs-growth .cs-market-check input{width:17px;height:17px;min-height:0;flex:none;accent-color:#426c43;margin:2px 0 0}
+.cs-market-tool-link{display:block;text-decoration:none;color:inherit}
+.cs-market-tool-link:hover{border-color:#8db273}
+.cs-market-tool-link strong{font-size:13px;color:#224832}
+@media(max-width:720px){.cs-market-grid,.cs-market-filter{grid-template-columns:1fr}}

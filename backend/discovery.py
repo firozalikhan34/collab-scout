@@ -4,6 +4,7 @@ from html.parser import HTMLParser
 from collections import OrderedDict
 from urllib.parse import urlparse
 import httpx
+from provider_budget import allow_provider
 
 NICHES = {
     "Travel & History": ["travel","tourism","history","heritage","hotel","tour"],
@@ -31,6 +32,7 @@ def brave(query):
         _calls[:]=[t for t in _calls if now-t<60]
         if len(_calls)>=int(os.getenv("BRAVE_REQUESTS_PER_MINUTE","10")): return []
         _calls.append(now)
+    if not os.getenv("BRAVE_API_KEY") or not allow_provider("brave"): return []
     result=_brave(query)
     with _lock:
         _cache[query]=(now,result)
@@ -52,6 +54,7 @@ def discover_local(niche,city,country):
     key,value=tags[niche]
     def quote(v): return v.replace("\\","\\\\").replace('"','\\"').replace("\n"," ")
     query=f'[out:json][timeout:20];area["name"="{quote(country)}"]["boundary"="administrative"]->.country;area(area.country)["name"="{quote(city)}"]->.city;nwr(area.city)["{key}"~"^({value})$"]["name"];out tags 100;'
+    if not allow_provider("overpass"): return []
     with httpx.Client(timeout=30) as client:
         r=client.post(os.getenv("OVERPASS_URL","https://overpass.private.coffee/api/interpreter"),data={"data":query})
         r.raise_for_status()
@@ -154,6 +157,7 @@ def extract_contacts(url):
         from urllib.robotparser import RobotFileParser
         robots=RobotFileParser()
         try:
+            if not allow_provider("crawler"): return []
             rr=client.get("https://"+origin+"/robots.txt")
             if rr.status_code==200: robots.parse(rr.text.splitlines())
             elif rr.status_code==404: robots.parse([])
@@ -166,6 +170,7 @@ def extract_contacts(url):
             if page in seen or not robots.can_fetch("CollabScoutContactDiscovery",page) or not public_https(page): continue
             seen.add(page)
             try:
+                if not allow_provider("crawler"): break
                 with client.stream("GET",page) as resp:
                     if resp.status_code!=200 or "text/html" not in resp.headers.get("content-type",""): continue
                     chunks=[]; size=0
