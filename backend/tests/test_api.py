@@ -21,3 +21,73 @@ def test_auth(client):
     assert client.post("/searches",headers=headers,json={"region":"local"}).status_code==400
 def test_prices(client):
     assert [p["price"] for p in client.get("/plans").json()]==[0,449,799,1499]
+
+def test_email_verification_is_paused(client, monkeypatch):
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    r=client.post("/auth/register",json={"email":"paused@example.com","password":"strong-test-password"})
+    headers={"Authorization":"Bearer "+r.json()["access_token"]}
+    assert client.post("/auth/resend-verification",headers=headers).json()=={"status":"disabled"}
+    response=client.post("/auth/verify",json={"token":"x"*20})
+    assert response.status_code==410
+
+def test_social_connection_configuration(client, monkeypatch):
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("SOCIAL_TOKEN_KEY",Fernet.generate_key().decode())
+    monkeypatch.setenv("YOUTUBE_CLIENT_ID","test-youtube-client")
+    monkeypatch.setenv("YOUTUBE_CLIENT_SECRET","test-youtube-secret")
+    monkeypatch.setenv("YOUTUBE_REDIRECT_URI","http://localhost:8000/social/callback/youtube")
+    monkeypatch.setenv("META_CLIENT_ID","test-meta-client")
+    monkeypatch.delenv("META_CLIENT_SECRET",raising=False)
+    r=client.post("/auth/register",json={"email":"social@example.com","password":"strong-test-password"})
+    headers={"Authorization":"Bearer "+r.json()["access_token"]}
+    status=client.get("/social/config",headers=headers)
+    assert status.status_code==200
+    assert status.json()["youtube"]=={"ready":True,"missing":[]}
+    assert status.json()["facebook"]=={"ready":False,"missing":["META_CLIENT_SECRET"]}
+    assert status.json()["instagram"]=={"ready":False,"missing":["META_CLIENT_SECRET"]}
+    youtube=client.post("/social/youtube/connect",headers=headers)
+    assert youtube.status_code==200
+    assert youtube.json()["url"].startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    for provider in ("facebook","instagram"):
+        response=client.post(f"/social/{provider}/connect",headers=headers)
+        assert response.status_code==503
+        assert "META_CLIENT_SECRET" in response.json()["detail"]
+
+def test_shortlist_and_contact_unlocks(client, monkeypatch):
+    import main
+    from sqlalchemy.orm import Session
+    monkeypatch.setattr(main,"discover_local",lambda *_: [])
+    monkeypatch.delenv("BRAVE_API_KEY",raising=False)
+    with Session(engine) as session:
+        session.add_all([main.Brand(name=f"Brand {i}",niche="Food & Cooking",city="Mumbai",country="India",website=f"https://brand{i}.example",email=f"hello@brand{i}.example",phone="",source=f"https://brand{i}.example/contact") for i in range(3)])
+        session.commit()
+    registered=client.post("/auth/register",json={"email":"shortlist@example.com","password":"strong-test-password"})
+    headers={"Authorization":"Bearer "+registered.json()["access_token"]}
+    profile={"name":"Creator","city":"Mumbai","country":"India","language":"English","social_links":[],"niche":"Food & Cooking"}
+    assert client.put("/me/profile",headers=headers,json=profile).status_code==200
+    search=client.post("/searches",headers=headers,json={"region":"local"})
+    assert search.status_code==200
+    data=search.json()
+    assert len(data["results"])==3
+    assert all(x["locked"] and "email" not in x and "source" not in x for x in data["results"])
+    assert all(x["name"] and x["niche"] and x["source_host"] and x["sourced_at"] for x in data["results"])
+    first,second,third=[x["brand_id"] for x in data["results"]]
+    saved=client.post("/saved-brands",headers=headers,json={"brand_id":third})
+    assert saved.status_code==201
+    assert saved.json()["locked"] and "email" not in saved.json()
+    assert client.patch(f"/saved-brands/{third}",headers=headers,json={"status":"contacted"}).json()["status"]=="contacted"
+    assert client.get("/saved-brands",headers=headers).json()[0]["status"]=="contacted"
+    other=client.post("/auth/register",json={"email":"other@example.com","password":"strong-test-password"})
+    other_headers={"Authorization":"Bearer "+other.json()["access_token"]}
+    assert client.post("/saved-brands",headers=other_headers,json={"brand_id":first}).status_code==404
+    assert client.post(f"/searches/{data['id']}/unlock/{first}",headers=other_headers).status_code==404
+    assert client.patch(f"/saved-brands/{third}",headers=other_headers,json={"status":"won"}).status_code==404
+    for brand_id in (first,second):
+        unlocked=client.post(f"/searches/{data['id']}/unlock/{brand_id}",headers=headers)
+        assert unlocked.status_code==200
+    assert client.post(f"/searches/{data['id']}/unlock/{first}",headers=headers).status_code==200
+    assert client.post("/saved-brands",headers=headers,json={"brand_id":first}).json()["email"].startswith("hello@")
+    assert client.post(f"/searches/{data['id']}/unlock/{third}",headers=headers).status_code==403
+    assert next(x for x in client.get("/saved-brands",headers=headers).json() if x["brand_id"]==third)["locked"]
+    assert client.delete(f"/saved-brands/{third}",headers=headers).status_code==200
+    assert len(client.get("/saved-brands",headers=headers).json())==1

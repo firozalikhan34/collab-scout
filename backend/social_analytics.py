@@ -4,12 +4,21 @@ from urllib.parse import urlencode
 from datetime import datetime, timezone, timedelta
 from fastapi import HTTPException
 
-def config(provider):
+def config_keys(provider):
     prefix="YOUTUBE" if provider=="youtube" else "META"
-    values=[os.getenv(prefix+"_"+k) for k in ("CLIENT_ID","CLIENT_SECRET","REDIRECT_URI")]
-    if provider=="instagram": values[2]=os.getenv("META_INSTAGRAM_REDIRECT_URI")
-    if not all(values): raise HTTPException(503,"Social integration not configured")
-    return values
+    keys=[prefix+"_"+k for k in ("CLIENT_ID","CLIENT_SECRET","REDIRECT_URI")]
+    if provider=="instagram": keys[2]="META_INSTAGRAM_REDIRECT_URI"
+    return keys
+
+
+def missing_config(provider):
+    return [key for key in config_keys(provider) if not os.getenv(key)]
+
+
+def config(provider):
+    missing=missing_config(provider)
+    if missing: raise HTTPException(503,"Social integration requires: "+", ".join(missing))
+    return [os.getenv(key) for key in config_keys(provider)]
 
 def graph():
     return "https://graph.facebook.com/"+os.getenv("META_GRAPH_VERSION","v27.0")

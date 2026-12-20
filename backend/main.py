@@ -47,6 +47,14 @@ class Brand(Base):
     email: Mapped[str] = mapped_column(String(254), default="")
     phone: Mapped[str] = mapped_column(String(50), default="")
     source: Mapped[str] = mapped_column(String(500))
+    sourced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+class SavedBrand(Base):
+    __tablename__ = "saved_brands"
+    user_id: Mapped[int] = mapped_column(primary_key=True)
+    brand_id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(String(20), default="saved")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 app = FastAPI(title="CollabScout")
 app.add_middleware(CORSMiddleware, allow_origins=[os.getenv("FRONTEND_ORIGIN","http://localhost:5173")], allow_methods=["*"], allow_headers=["*"])
 _rate_lock=Lock()
@@ -71,7 +79,7 @@ async def security_middleware(request,call_next):
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="no-referrer"
-    if path.startswith(("/me","/searches","/auth","/payments","/admin")): response.headers["Cache-Control"]="no-store"
+    if path.startswith(("/me","/searches","/saved-brands","/auth","/payments","/admin")): response.headers["Cache-Control"]="no-store"
     return response
 def db():
     with Session(engine) as session: yield session
@@ -150,25 +158,35 @@ def niches(body:NicheRequest,u=Depends(current)):
     return {"suggestions":suggest(text),"all":list(NICHES)}
 class SearchRequest(BaseModel):
     region: Literal["local","national","worldwide"]="local"
-def visible(row):
-    return {"id":row.id,"niche":row.niche,"results":[{"locked":True} if x.get("locked") else x for x in row.results],"created_at":row.created_at}
+def brand_card(brand, unlocked=False):
+    source_host=urlparse(brand.source).hostname or "Public listing"
+    card={"brand_id":brand.id,"name":brand.name,"niche":brand.niche,"city":brand.city,"country":brand.country,"website":brand.website,"source_host":source_host,"sourced_at":brand.sourced_at,"contact_types":[kind for kind,value in (("email",brand.email),("phone",brand.phone)) if value],"locked":not unlocked}
+    if unlocked: card.update(email=brand.email,phone=brand.phone,source=brand.source)
+    return card
+def visible(row,s):
+    ids=[x.get("brand_id") for x in row.results if x.get("brand_id")]
+    brands={b.id:b for b in s.scalars(select(Brand).where(Brand.id.in_(ids)))} if ids else {}
+    results=[]
+    for x in row.results:
+        brand=brands.get(x.get("brand_id"))
+        if brand: results.append(brand_card(brand,not x.get("locked",True)))
+        else: results.append({"brand_id":x.get("brand_id"),"name":x.get("name","Brand unavailable"),"locked":True})
+    return {"id":row.id,"niche":row.niche,"results":results,"created_at":row.created_at}
 @app.get("/searches")
 def history(u=Depends(current),s=Depends(db)):
-    return [visible(x) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
+    return [visible(x,s) for x in s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc()))]
 @app.post("/searches")
 def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
     u=s.scalar(select(User).where(User.id==u.id).with_for_update().execution_options(populate_existing=True))
     p=u.profile
     if not p or not p.get("niche"): raise HTTPException(400,"Confirm your niche first")
     if body.region=="worldwide" and u.plan in ("free","starter"): raise HTTPException(403,"Upgrade for worldwide search")
-    limits={"free":(1,2),"starter":(5,50),"growth":(15,150),"professional":(40,400)}
-    max_search,max_contacts=limits[u.plan]
+    limits={"free":1,"starter":5,"growth":15,"professional":40}
+    max_search=limits[u.plan]
     all_rows=list(s.scalars(select(Search).where(Search.user_id==u.id)))
     month=datetime.now(timezone.utc).replace(day=1,hour=0,minute=0,second=0,microsecond=0,tzinfo=None)
     rows=[r for r in all_rows if u.plan=="free" or r.created_at>=month]
     if len(rows)>=max_search: raise HTTPException(403,"Search quota reached")
-    known={x["brand_id"] for r in all_rows for x in r.results if not x.get("locked")}
-    used={x["brand_id"] for r in all_rows for x in r.results if not x.get("locked") and (u.plan=="free" or x.get("unlocked_month",r.created_at.strftime("%Y-%m"))==month.strftime("%Y-%m"))}
     q=select(Brand).where(Brand.niche==p["niche"])
     if body.region!="worldwide": q=q.where(Brand.country==p["country"])
     if body.region=="local": q=q.where(Brand.city==p["city"])
@@ -193,17 +211,10 @@ def search(body:SearchRequest,u=Depends(current),s=Depends(db)):
             if not brands: raise HTTPException(503,"Web discovery unavailable; retry later")
     brands=[b for b in brands if b.email or b.phone]
     if not brands: return {"results":[],"message":"No sourced contacts found; no search credit used"}
-    brands.sort(key=lambda b:b.id in known)
-    results=[]
-    for b in brands[:20]:
-        if b.id in known or len(used)<max_contacts:
-            if b.id not in known: used.add(b.id)
-            results.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country,unlocked_month=next((z.get("unlocked_month",r.created_at.strftime("%Y-%m")) for r in all_rows for z in r.results if not z.get("locked") and z.get("brand_id")==b.id),month.strftime("%Y-%m"))))
-        else:
-            results.append({"locked":True,"brand_id":b.id})
+    results=[{"locked":True,"brand_id":b.id} for b in brands[:20]]
     row=Search(user_id=u.id,niche=p["niche"],results=results)
     s.add(row);s.commit();s.refresh(row)
-    return visible(row)
+    return visible(row,s)
 
 # Cashfree hosted checkout; entitlement granted only after server-side verification.
 import uuid
@@ -264,30 +275,66 @@ def reconcile(order_id,s,user_id=None):
 def payment_history(u=Depends(current),s=Depends(db)):
     return [{"id":p.id,"plan":p.plan,"amount":p.amount,"status":p.status} for p in s.scalars(select(Payment).where(Payment.user_id==u.id).order_by(Payment.created_at.desc()))]
 
-@app.post("/searches/{search_id}/unlock")
-def unlock_search(search_id:int,u=Depends(current),s=Depends(db)):
+@app.post("/searches/{search_id}/unlock/{brand_id}")
+def unlock_search(search_id:int,brand_id:int,u=Depends(current),s=Depends(db)):
     u=s.scalar(select(User).where(User.id==u.id).with_for_update())
-    if u.plan=="free": raise HTTPException(403,"Paid membership required")
-    row=s.scalar(select(Search).where(Search.id==search_id,Search.user_id==u.id))
+    row=s.scalar(select(Search).where(Search.id==search_id,Search.user_id==u.id).with_for_update())
     if not row: raise HTTPException(404,"Search not found")
+    if not any(x.get("brand_id")==brand_id for x in row.results): raise HTTPException(404,"Brand not found in search")
+    brand=s.get(Brand,brand_id)
+    if not brand: raise HTTPException(404,"Brand no longer available")
     rows=list(s.scalars(select(Search).where(Search.user_id==u.id)))
-    known={x["brand_id"] for r in rows for x in r.results if not x.get("locked")}
-    # Record unlocks independently of original search date.
+    known={x["brand_id"] for r in rows for x in r.results if not x.get("locked") and x.get("brand_id")}
     month=datetime.now(timezone.utc).strftime("%Y-%m")
-    used={x["brand_id"] for r in rows for x in r.results if not x.get("locked") and x.get("unlocked_month",r.created_at.strftime("%Y-%m"))==month}
-    limit={"starter":50,"growth":150,"professional":400}[u.plan]
-    result=[]
-    for x in row.results:
-        bid=x.get("brand_id")
-        if not x.get("locked") or not bid or (bid not in known and len(used)>=limit):
-            result.append(x);continue
-        b=s.get(Brand,bid)
-        if not b: result.append(x);continue
-        if bid not in known: used.add(bid); known.add(bid)
-        result.append(dict(brand_id=b.id,locked=False,name=b.name,email=b.email,phone=b.phone,website=b.website,source=b.source,city=b.city,country=b.country,unlocked_month=next((z.get("unlocked_month",r.created_at.strftime("%Y-%m")) for r in rows for z in r.results if not z.get("locked") and z.get("brand_id")==bid),month)))
-    row.results=result
+    used={x["brand_id"] for r in rows for x in r.results if not x.get("locked") and x.get("brand_id") and (u.plan=="free" or x.get("unlocked_month",r.created_at.strftime("%Y-%m"))==month)}
+    limit={"free":2,"starter":50,"growth":150,"professional":400}[u.plan]
+    if brand_id not in known and len(used)>=limit: raise HTTPException(403,"Contact credit limit reached")
+    row.results=[{**x,"locked":False,"unlocked_month":month} if x.get("brand_id")==brand_id else x for x in row.results]
     s.commit()
-    return visible(row)
+    return visible(row,s)
+
+class SaveBrandRequest(BaseModel):
+    brand_id: int = Field(gt=0)
+class SavedStatusRequest(BaseModel):
+    status: Literal["saved","contacted","replied","negotiating","won","lost"]
+def saved_view(item,brand,unlocked,search_id):
+    return {**brand_card(brand,unlocked),"search_id":search_id,"status":item.status,"saved_at":item.created_at,"updated_at":item.updated_at}
+@app.get("/saved-brands")
+def saved_brands(u=Depends(current),s=Depends(db)):
+    rows=list(s.scalars(select(SavedBrand).where(SavedBrand.user_id==u.id).order_by(SavedBrand.updated_at.desc())))
+    if not rows: return []
+    brands={b.id:b for b in s.scalars(select(Brand).where(Brand.id.in_([item.brand_id for item in rows])))}
+    searches=list(s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc())))
+    unlocked={x.get("brand_id") for search in searches for x in search.results if not x.get("locked")}
+    search_ids={x.get("brand_id"):search.id for search in searches for x in search.results if x.get("brand_id")}
+    return [saved_view(item,brands[item.brand_id],item.brand_id in unlocked,search_ids.get(item.brand_id)) for item in rows if item.brand_id in brands]
+@app.post("/saved-brands",status_code=201)
+def save_brand(body:SaveBrandRequest,u=Depends(current),s=Depends(db)):
+    brand=s.get(Brand,body.brand_id)
+    if not brand: raise HTTPException(404,"Brand not found")
+    searches=list(s.scalars(select(Search).where(Search.user_id==u.id).order_by(Search.id.desc())))
+    matching_search=next((row for row in searches if any(x.get("brand_id")==body.brand_id for x in row.results)),None)
+    if not matching_search: raise HTTPException(404,"Brand not found in your searches")
+    item=s.get(SavedBrand,(u.id,body.brand_id))
+    if not item:
+        item=SavedBrand(user_id=u.id,brand_id=body.brand_id,status="saved")
+        s.add(item);s.commit();s.refresh(item)
+    unlocked=any(not x.get("locked") and x.get("brand_id")==body.brand_id for row in searches for x in row.results)
+    return saved_view(item,brand,unlocked,matching_search.id)
+@app.patch("/saved-brands/{brand_id}")
+def update_saved_brand(brand_id:int,body:SavedStatusRequest,u=Depends(current),s=Depends(db)):
+    item=s.get(SavedBrand,(u.id,brand_id))
+    if not item: raise HTTPException(404,"Saved brand not found")
+    item.status=body.status
+    item.updated_at=datetime.now(timezone.utc).replace(tzinfo=None)
+    s.commit()
+    return {"brand_id":brand_id,"status":item.status,"updated_at":item.updated_at}
+@app.delete("/saved-brands/{brand_id}")
+def remove_saved_brand(brand_id:int,u=Depends(current),s=Depends(db)):
+    item=s.get(SavedBrand,(u.id,brand_id))
+    if not item: raise HTTPException(404,"Saved brand not found")
+    s.delete(item);s.commit()
+    return {"status":"removed"}
 
 from fastapi import Request
 import hmac, hashlib, base64, time
@@ -370,7 +417,7 @@ def admin_searches(offset:int=0,u=Depends(admin),s=Depends(db)):
 def admin_reconcile(order_id:str,u=Depends(admin),s=Depends(db)):
     return reconcile(order_id,s)
 
-from social_analytics import authorization, exchange, accounts, seal, unseal, refresh_access, cipher
+from social_analytics import authorization, exchange, accounts, seal, unseal, refresh_access, cipher, missing_config
 from fastapi.responses import RedirectResponse
 class SocialSnapshot(Base):
     __tablename__="social_snapshots"
@@ -387,6 +434,18 @@ class SocialState(Base):
     user_id: Mapped[int]=mapped_column(index=True)
     provider: Mapped[str]=mapped_column(String(20))
     expires: Mapped[datetime]=mapped_column(DateTime)
+@app.get("/social/config")
+def social_config(u=Depends(current)):
+    try:
+        cipher()
+        encryption_missing=[]
+    except (HTTPException,ValueError):
+        encryption_missing=["SOCIAL_TOKEN_KEY"]
+    result={}
+    for provider in ("youtube","facebook","instagram"):
+        missing=encryption_missing+missing_config(provider)
+        result[provider]={"ready":not missing,"missing":missing}
+    return result
 @app.post("/social/{provider}/connect")
 def social_connect(provider:Literal["youtube","facebook","instagram"],u=Depends(current),s=Depends(db)):
     cipher()
@@ -514,13 +573,16 @@ def consume_action(s,raw,purpose):
     return u
 @app.post("/auth/resend-verification")
 def resend_verification(u=Depends(current),s=Depends(db)):
-    if not u.email_verified: send_action(s,u,"verify")
-    return {"status":"ok"}
+    # Email verification is paused. Restore the send_action call when it is enabled.
+    # if not u.email_verified: send_action(s,u,"verify")
+    return {"status":"disabled"}
 @app.post("/auth/verify")
 def verify_email(body:ActionRequest,s=Depends(db)):
-    u=consume_action(s,body.token,"verify")
-    u.email_verified=True;s.commit()
-    return {"status":"verified"}
+    # Email verification is paused. Keep the old flow here for later reactivation.
+    # u=consume_action(s,body.token,"verify")
+    # u.email_verified=True;s.commit()
+    # return {"status":"verified"}
+    raise HTTPException(410,"Email verification is currently disabled")
 @app.post("/auth/forgot")
 def forgot(body:EmailRequest,s=Depends(db)):
     u=s.scalar(select(User).where(User.email==body.email.lower()))

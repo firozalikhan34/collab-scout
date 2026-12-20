@@ -1,0 +1,49 @@
+.audience-section{padding:105px 5.3%!important;background:#eef3e7;overflow:hidden}
+.audience-inner{display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr);align-items:center;gap:7%;max-width:1285px;margin:auto}
+.audience-copy h2,.perspectives-heading h2{margin:20px 0;font-size:clamp(40px,4.5vw,63px);line-height:1.1;letter-spacing:-.055em}
+.audience-copy h2 em,.perspectives-heading h2 em{font-family:Georgia,serif;font-style:italic;font-weight:400;color:#619465}
+.audience-copy>p{max-width:480px;font-size:16px}
+.audience-tags{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 18px}
+.audience-tags span{padding:9px 12px;border:1px solid #cdddc6;border-radius:20px;background:#ffffffa6;color:#496a4d;font-size:11px;font-weight:800}
+.audience-context{color:#819583;font-size:11px;font-weight:700}
+.audience-panel{padding:28px;border:1px solid #e4ebe0;border-radius:20px;background:white;box-shadow:0 23px 55px #29462916;transform:rotate(1deg);transition:transform .3s ease,box-shadow .3s ease}
+.audience-panel:hover{transform:rotate(0) translateY(-5px);box-shadow:0 28px 60px #29462920}
+.audience-panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:22px;border-bottom:1px solid #e7eee4}
+.audience-panel-head small{color:#7ca276;font-size:10px;font-weight:800;letter-spacing:.15em}
+.audience-panel-head h3{margin:5px 0 0;font-size:23px;letter-spacing:-.04em}
+.audience-panel-symbol{display:grid;place-items:center;width:45px;height:45px;border-radius:12px;background:#e6f3d9;color:#58865a;font-size:29px}
+.audience-visual-grid{display:grid;grid-template-columns:1fr 1fr;gap:30px;padding:26px 0}
+.audience-subhead{display:flex;justify-content:space-between;gap:6px;margin-bottom:23px}
+.audience-subhead strong{font-size:12px}
+.audience-subhead span{color:#a5b1a5;font-size:10px}
+.age-row{display:grid;grid-template-columns:42px 1fr 30px;align-items:center;gap:9px;margin:19px 0;color:#718473;font-size:11px}
+.age-row>strong{text-align:right;color:#415e47;font-size:11px}
+.age-track{height:9px;overflow:hidden;border-radius:8px;background:#ecf2e9}
+.age-track i{display:block;height:100%;border-radius:8px;background:#9cc875;animation:age-grow .9s ease both}
+.age-row:nth-child(3) .age-track i{background:#b7d991}.age-row:nth-child(4) .age-track i{background:#d2e6b9}.age-row:nth-child(5) .age-track i{background:#e5efd7}
+.audience-donut{display:grid;place-items:center;width:145px;height:145px;margin:0 auto 14px;border-radius:50%;background:conic-gradient(#8fc176 0 62%,#f3c7af 62% 85%,#d9c6e9 85% 100%)}
+.audience-donut>div{display:flex;flex-direction:column;align-items:center;justify-content:center;width:94px;height:94px;border-radius:50%;background:white}
+.audience-donut strong{font-family:Manrope,sans-serif;font-size:26px;letter-spacing:-.05em}.audience-donut span{color:#8da08e;font-size:10px}
+.audience-legend{display:grid;gap:7px}
+.audience-legend>div{display:flex;align-items:center;gap:7px;font-size:10px;color:#6b7e6c}
+.audience-legend strong{margin-left:auto;color:#3d5c42;font-size:10px}
+.legend-dot{width:8px;height:8px;border-radius:50%}.legend-dot.green{background:#8fc176}.legend-dot.peach{background:#f3c7af}.legend-dot.lilac{background:#d9c6e9}
+.audience-panel-foot{display:flex;align-items:center;gap:7px;padding-top:17px;border-top:1px solid #e7eee4;color:#8ba18a;font-size:10px;font-weight:700}.audience-panel-foot span{color:#8dbb63;font-size:18px}
+.perspectives-section{padding:105px 5.3%!important;background:#fbfcf8}
+.perspectives-inner{max-width:1285px;margin:auto}
+.perspectives-heading{display:flex;align-items:end;justify-content:space-between;gap:45px;margin-bottom:43px}
+.perspectives-heading h2{margin-bottom:0}.perspectives-heading>p{max-width:370px;margin:0 0 7px;font-size:15px}
+.perspective-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.perspective-card{display:flex;flex-direction:column;min-height:310px;padding:28px;margin:0;border:1px solid #e1e9df;border-radius:16px;background:#f5f8f1;transition:transform .25s ease,box-shadow .25s ease}
+.perspective-card:nth-child(2){background:#f8f2f7}.perspective-card:nth-child(3){background:#f7f8e9}
+.perspective-card:hover{transform:translateY(-6px);box-shadow:0 17px 35px #24412516}
+.perspective-quote-mark{height:49px;color:#81af79;font-family:Georgia,serif;font-size:72px;line-height:1}
+.perspective-card blockquote{flex:1;margin:18px 0 25px;color:#263c2d;font-family:Manrope,sans-serif;font-size:19px;font-weight:700;line-height:1.45;letter-spacing:-.035em}
+.perspective-person{display:flex;align-items:center;gap:10px;padding-top:18px;border-top:1px solid #dce7da}
+.perspective-avatar{display:grid;place-items:center;width:41px;height:41px;border-radius:50%;font-family:Georgia,serif;font-size:20px;font-weight:700}.perspective-avatar.peach{background:#f4d5c3;color:#9a6550}.perspective-avatar.lilac{background:#e3d0ee;color:#7f5a91}.perspective-avatar.lime{background:#d9edab;color:#5c7e3d}
+.perspective-person strong,.perspective-person small{display:block}.perspective-person strong{font-size:11px}.perspective-person small{margin-top:2px;color:#8b9b8a;font-size:10px}
+@keyframes age-grow{from{width:0}}
+@media(max-width:980px){.audience-inner{grid-template-columns:1fr;gap:45px}.audience-copy{max-width:680px}.audience-panel{max-width:750px}.perspective-grid{gap:11px}.perspective-card{padding:22px}.perspective-card blockquote{font-size:17px}}
+@media(max-width:700px){.audience-section,.perspectives-section{padding:75px 5%!important}.audience-panel{transform:none}.perspectives-heading{display:block}.perspectives-heading>p{margin-top:18px}.perspective-grid{grid-template-columns:1fr}.perspective-card{min-height:240px}.perspective-card blockquote{font-size:19px}}
+@media(max-width:480px){.audience-panel{padding:19px}.audience-panel-head h3{font-size:19px}.audience-visual-grid{grid-template-columns:1fr;gap:5px}.audience-location{padding-top:15px;border-top:1px solid #e7eee4}.audience-donut{width:140px;height:140px}.audience-context{display:block}.audience-copy h2,.perspectives-heading h2{font-size:40px}}
+@media(prefers-reduced-motion:reduce){.age-track i{animation:none}.audience-panel,.perspective-card{transition:none}}
