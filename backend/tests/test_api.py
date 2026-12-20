@@ -6,10 +6,20 @@ from fastapi.testclient import TestClient
 import pytest
 @pytest.fixture
 def client():
+    # Isolate the in-memory rate limiter just as we isolate the database.
+    # Production rate-limit behavior is unchanged.
+    from main import _rate_buckets, _rate_lock
+    with _rate_lock:
+        _rate_buckets.clear()
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
-    with TestClient(app) as c: yield c
-    Base.metadata.drop_all(engine)
+    try:
+        with TestClient(app) as c:
+            yield c
+    finally:
+        Base.metadata.drop_all(engine)
+        with _rate_lock:
+            _rate_buckets.clear()
 def test_auth(client):
     body={"email":"creator@example.com","password":"strong-test-password"}
     r=client.post("/auth/register",json=body)
@@ -213,3 +223,10 @@ def test_portfolio_publish_privacy_and_lifecycle(client):
     assert client.put("/me/portfolio",headers=owner,json=publish).status_code==200
     assert client.delete("/me/media-kit",headers=owner).status_code==200
     assert client.get("/public/creators/test-creator").status_code==404
+
+
+def test_auth_rate_limit_remains_enabled(client):
+    # Invalid requests still consume the route's per-minute budget.
+    for _ in range(10):
+        assert client.post("/auth/register",json={}).status_code==422
+    assert client.post("/auth/register",json={}).status_code==429
