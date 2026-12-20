@@ -163,3 +163,53 @@ def test_media_kit_private_draft_and_owned_accounts(client):
     assert client.get("/me/media-kit",headers=first).json()["draft"] is not None
     assert client.delete("/me/media-kit",headers=first).status_code==200
     assert client.get("/me/media-kit",headers=first).json()["draft"] is None
+
+
+def test_portfolio_publish_privacy_and_lifecycle(client):
+    import main
+    from sqlalchemy.orm import Session
+    def headers(email):
+        r=client.post("/auth/register",json={"email":email,"password":"strong-test-password"})
+        assert r.status_code==201
+        return {"Authorization":"Bearer "+r.json()["access_token"]}
+    owner=headers("portfolio-owner@example.com")
+    other=headers("portfolio-other@example.com")
+    with Session(engine) as s:
+        u=s.scalar(main.select(main.User).where(main.User.email=="portfolio-owner@example.com"))
+        snapshot=main.SocialSnapshot(user_id=u.id,platform="youtube",account_id="private-channel",metrics={"subscribers":99},encrypted_token="private-token")
+        s.add(snapshot);s.commit();sid=snapshot.id
+    draft={"display_name":"Test Creator","bio":"Making videos","niche":"Travel","location":"Indore",
+           "contact_email":"business@example.com","social_links":["https://example.com/channel"],
+           "selected_account_ids":[sid],"manual_metrics":[{"platform":"instagram","audience":100}],
+           "offerings":[{"service":"Reel","rate":"INR 1000"}]}
+    assert client.put("/me/media-kit",headers=owner,json=draft).status_code==200
+    assert client.get("/public/creators/test-creator").status_code==404
+    assert client.get("/me/portfolio").status_code in (401,403)
+    assert client.put("/me/portfolio",headers=owner,json={"slug":"admin","confirm_public":True}).status_code==422
+    assert client.put("/me/portfolio",headers=owner,json={"slug":"test-creator"}).status_code==422
+    publish={"slug":"test-creator","confirm_public":True}
+    assert client.put("/me/portfolio",headers=owner,json=publish).status_code==200
+    public=client.get("/public/creators/test-creator")
+    assert public.status_code==200 and public.headers["Cache-Control"]=="no-store"
+    data=public.json()["portfolio"]
+    assert data["display_name"]=="Test Creator"
+    assert data["contact_email"]==data["location"]==""
+    assert not data["manual_metrics"] and data["offerings"][0]["rate"]==""
+    assert "selected_account_ids" not in public.text and "private-token" not in public.text
+    assert "private-channel" not in public.text and "portfolio-owner@example.com" not in public.text
+    assert client.get("/me/portfolio",headers=other).json()["slug"] is None
+    assert client.put("/me/media-kit",headers=other,json={"display_name":"Other"}).status_code==200
+    assert client.put("/me/portfolio",headers=other,json=publish).status_code==409
+    assert client.put("/me/portfolio",headers=owner,json={**publish,"slug":"new-name"}).status_code==409
+    assert client.put("/me/portfolio",headers=owner,json={**publish,"include_contact":True,"include_location":True,"include_metrics":True,"include_rates":True}).status_code==200
+    data=client.get("/public/creators/test-creator").json()["portfolio"]
+    assert data["contact_email"]=="business@example.com" and data["location"]=="Indore"
+    assert data["manual_metrics"][0]["audience"]==100 and data["offerings"][0]["rate"]=="INR 1000"
+    assert client.delete("/me/portfolio",headers=other).status_code==200
+    assert client.get("/public/creators/test-creator").status_code==200
+    assert client.delete("/me/portfolio",headers=owner).status_code==200
+    assert client.get("/public/creators/test-creator").status_code==404
+    assert client.put("/me/portfolio",headers=other,json=publish).status_code==409
+    assert client.put("/me/portfolio",headers=owner,json=publish).status_code==200
+    assert client.delete("/me/media-kit",headers=owner).status_code==200
+    assert client.get("/public/creators/test-creator").status_code==404

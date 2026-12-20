@@ -41,6 +41,15 @@ class CreatorMediaKit(Base):
     payload: Mapped[dict] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
+class CreatorPortfolio(Base):
+    __tablename__ = "creator_portfolios"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(50), unique=True)
+    published: Mapped[bool] = mapped_column(default=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    options: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
+
 class Search(Base):
     __tablename__ = "searches"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -821,5 +830,86 @@ def delete_media_kit(u=Depends(current),s=Depends(db)):
     row=s.get(CreatorMediaKit,u.id)
     if row:
         s.delete(row)
-        s.commit()
+    portfolio=s.get(CreatorPortfolio,u.id)
+    if portfolio:
+        portfolio.published=False
+        portfolio.payload={}
+        portfolio.updated_at=datetime.now(timezone.utc).replace(tzinfo=None)
+    s.commit()
     return {"status":"deleted"}
+
+
+# Public creator portfolio: no external services, no implicit publishing.
+from creator_portfolio import PortfolioPublish, public_snapshot
+
+
+def portfolio_owner_response(row):
+    if not row:
+        return {"slug":None,"published":False,"options":{},"portfolio":None,"updated_at":None}
+    return {"slug":row.slug,"published":row.published,"options":row.options,
+            "portfolio":row.payload if row.published else None,"updated_at":row.updated_at}
+
+
+@app.get("/me/portfolio")
+def get_portfolio(u=Depends(current),s=Depends(db)):
+    return portfolio_owner_response(s.get(CreatorPortfolio,u.id))
+
+
+@app.put("/me/portfolio")
+def publish_portfolio(body:PortfolioPublish,u=Depends(current),s=Depends(db)):
+    from sqlalchemy.exc import IntegrityError
+    if not body.confirm_public:
+        raise HTTPException(422,"Confirm that the selected information will be public")
+    s.scalar(select(User).where(User.id==u.id).with_for_update())
+    kit=s.get(CreatorMediaKit,u.id)
+    if not kit:
+        raise HTTPException(409,"Save a media kit draft before publishing")
+    row=s.get(CreatorPortfolio,u.id)
+    if row and row.slug!=body.slug:
+        raise HTTPException(409,"Your reserved portfolio URL cannot be changed")
+    if body.include_contact and not kit.payload.get("contact_email"):
+        raise HTTPException(422,"Add a collaboration email to your media kit first")
+    now=datetime.now(timezone.utc).replace(tzinfo=None)
+    snapshot=public_snapshot(kit.payload,body)
+    options=body.model_dump(exclude={"slug","confirm_public"})
+    if row:
+        row.payload=snapshot
+        row.options=options
+        row.published=True
+        row.updated_at=now
+    else:
+        row=CreatorPortfolio(user_id=u.id,slug=body.slug,published=True,payload=snapshot,options=options,updated_at=now)
+        s.add(row)
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409,"This portfolio URL is already taken")
+    return portfolio_owner_response(row)
+
+
+@app.delete("/me/portfolio")
+def unpublish_portfolio(u=Depends(current),s=Depends(db)):
+    s.scalar(select(User).where(User.id==u.id).with_for_update())
+    row=s.get(CreatorPortfolio,u.id)
+    if row:
+        row.published=False
+        row.payload={}
+        row.updated_at=datetime.now(timezone.utc).replace(tzinfo=None)
+        s.commit()
+    return {"status":"unpublished"}
+
+
+@app.get("/public/creators/{slug}")
+def public_portfolio(slug:str,s=Depends(db)):
+    from fastapi.responses import JSONResponse
+    from fastapi.encoders import jsonable_encoder
+    if len(slug)>50:
+        raise HTTPException(404,"Portfolio not found")
+    row=s.scalar(select(CreatorPortfolio).where(CreatorPortfolio.slug==slug,CreatorPortfolio.published.is_(True)))
+    if not row or row.slug!=slug:
+        raise HTTPException(404,"Portfolio not found")
+    return JSONResponse(
+        content=jsonable_encoder({"slug":row.slug,"portfolio":row.payload,"updated_at":row.updated_at}),
+        headers={"Cache-Control":"no-store","X-Robots-Tag":"noindex"},
+    )
