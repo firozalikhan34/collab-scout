@@ -9,7 +9,7 @@ from threading import Lock
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import create_engine, String, Integer, JSON, select, DateTime, Text, func
+from sqlalchemy import create_engine, String, Integer, JSON, select, DateTime, Text, func, ForeignKey
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
 from pwdlib import PasswordHash
 import jwt
@@ -35,6 +35,12 @@ class User(Base):
     email_verified: Mapped[bool]=mapped_column(default=False)
     auth_version: Mapped[int]=mapped_column(default=0)
     paid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+class CreatorMediaKit(Base):
+    __tablename__ = "creator_media_kits"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
 class Search(Base):
     __tablename__ = "searches"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -775,3 +781,45 @@ def reset(body:ResetRequest,s=Depends(db)):
     u=consume_action(s,body.token,"reset")
     u.password=passwords.hash(body.password);u.auth_version+=1;s.commit()
     return {"status":"Password updated"}
+
+
+# Private media kit drafts. Authentication and ownership are enforced server-side.
+from media_kit import MediaKitInput
+
+@app.get("/me/media-kit")
+def get_media_kit(u=Depends(current),s=Depends(db)):
+    row=s.get(CreatorMediaKit,u.id)
+    if row is None:
+        return {"draft":None,"updated_at":None}
+    data=dict(row.payload)
+    owned=set(s.scalars(select(SocialSnapshot.id).where(SocialSnapshot.user_id==u.id)))
+    data["selected_account_ids"]=[i for i in data.get("selected_account_ids",[]) if i in owned]
+    return {"draft":data,"updated_at":row.updated_at}
+
+@app.put("/me/media-kit")
+def put_media_kit(body:MediaKitInput,u=Depends(current),s=Depends(db)):
+    # Serialize concurrent updates for the same creator.
+    s.scalar(select(User).where(User.id==u.id).with_for_update())
+    owned=set(s.scalars(select(SocialSnapshot.id).where(SocialSnapshot.user_id==u.id)))
+    if not set(body.selected_account_ids).issubset(owned):
+        raise HTTPException(422,"Select only your connected social accounts")
+    data=body.model_dump(mode="json")
+    row=s.get(CreatorMediaKit,u.id)
+    now=datetime.now(timezone.utc).replace(tzinfo=None)
+    if row:
+        row.payload=data
+        row.updated_at=now
+    else:
+        row=CreatorMediaKit(user_id=u.id,payload=data,updated_at=now)
+        s.add(row)
+    s.commit()
+    return {"draft":data,"updated_at":now}
+
+@app.delete("/me/media-kit")
+def delete_media_kit(u=Depends(current),s=Depends(db)):
+    s.scalar(select(User).where(User.id==u.id).with_for_update())
+    row=s.get(CreatorMediaKit,u.id)
+    if row:
+        s.delete(row)
+        s.commit()
+    return {"status":"deleted"}

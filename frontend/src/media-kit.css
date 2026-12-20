@@ -1,0 +1,84 @@
+/* Scoped styles for the new media kit tool. Existing dashboard and marketing CSS are unchanged. */
+.cs-mk{--mk-ink:#203025;--mk-muted:#64756a;--mk-line:#dfe8dd;--mk-green:#224832;--mk-lime:#d4ef85;color:var(--mk-ink);font-family:'DM Sans',system-ui,sans-serif;min-width:0}
+.cs-mk *,.cs-mk-print-root *{box-sizing:border-box}
+.cs-mk-public{max-width:1320px;margin:auto;padding:60px 32px 80px}
+.cs-mk-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;margin-bottom:24px}
+.cs-mk-eyebrow,.cs-mk-preview-heading>span{font-size:11px;font-weight:800;letter-spacing:.14em;color:#527c50}
+.cs-mk-heading h1{font-family:Manrope,system-ui,sans-serif;font-size:clamp(32px,4vw,53px);letter-spacing:-.055em;line-height:1.1;margin:9px 0}
+.cs-mk-heading p,.cs-mk-help{font-size:14px;line-height:1.55;color:var(--mk-muted);margin:8px 0 14px}
+.cs-mk-free{font-size:12px;background:#e9f4d5;border:1px solid #dcebc4;padding:8px 13px;border-radius:999px;font-weight:700;white-space:nowrap}
+.cs-mk-note{background:#eef5e7;border:1px solid #d9e7d1;border-radius:10px;padding:13px 16px;margin-bottom:18px;font-size:13px;line-height:1.5;color:#35583d}
+.cs-mk-note p{margin:0 0 8px}
+.cs-mk-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start;gap:24px}
+.cs-mk-editor{display:flex;flex-direction:column;gap:18px;min-width:0;margin:0;padding:22px;border:1px solid var(--mk-line);border-radius:16px;background:#fff}
+.cs-mk-editor fieldset{margin:0;padding:0 0 18px;border:0;border-bottom:1px solid var(--mk-line);min-width:0}
+.cs-mk-editor legend{float:left;width:100%;font-size:16px;font-weight:800;margin:0 0 14px}
+.cs-mk-editor legend+*{clear:both}
+.cs-mk-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
+.cs-mk-wide{grid-column:1/-1}
+.cs-mk-editor label{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;font-weight:700;margin:0;color:#35483a}
+.cs-mk-editor input:not([type=checkbox]),.cs-mk-editor select,.cs-mk-editor textarea{min-width:0;width:100%;min-height:40px;border:1px solid #d7e2d6;background:#fbfcfa;color:var(--mk-ink);padding:9px 11px;border-radius:8px;font:inherit;font-size:14px;box-shadow:none;margin:0}
+.cs-mk-editor textarea{resize:vertical}
+.cs-mk-editor input:focus,.cs-mk-editor select:focus,.cs-mk-editor textarea:focus{outline:2px solid #81a765;outline-offset:1px}
+.cs-mk-editor small,.cs-mk-saved,.cs-mk-preview-heading small{color:var(--mk-muted);font-size:12px}
+.cs-mk-editor .cs-mk-check{display:flex;flex-direction:row;align-items:center;gap:9px;padding:9px 0;font-size:13px}
+.cs-mk-editor input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:#426c43;flex:none}
+.cs-mk-repeat{border:1px solid var(--mk-line);border-radius:10px;padding:12px;margin:0 0 12px}
+.cs-mk-repeat-title,.cs-mk-saved{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.cs-mk-repeat-title strong{font-size:12px}
+.cs-mk-button{display:inline-flex;justify-content:center;align-items:center;border:1px solid transparent;min-height:42px;padding:10px 14px;border-radius:8px;font:inherit;font-size:13px;font-weight:800;cursor:pointer;text-align:center;white-space:normal}
+.cs-mk-button.primary{background:#224832;color:#fff}
+.cs-mk-button.secondary{background:#fff;color:#224832;border-color:#c9d8c7}
+.cs-mk-button:disabled,.cs-mk-text-button:disabled{opacity:.5;cursor:not-allowed}
+.cs-mk-button:not(:disabled):hover{filter:brightness(.96)}
+.cs-mk-text-button{background:none;border:0;color:#526f55;font:inherit;font-size:12px;font-weight:700;text-decoration:underline;padding:4px;cursor:pointer}
+.cs-mk-actions{display:flex;flex-wrap:wrap;gap:10px}
+.cs-mk-link-row{display:flex;align-items:flex-end;gap:8px;margin-bottom:10px}
+.cs-mk-link-row label{flex:1}
+.cs-mk-error{color:#9b352a;background:#fff1ee;border-radius:8px;padding:10px;font-size:13px;margin:0}
+.cs-mk-preview{position:sticky;top:90px;min-width:0;padding:0;background:none;border:0}
+.cs-mk-preview-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+.cs-mk-sheet{--sheet-bg:#fff;--sheet-cover:#183727;--sheet-accent:#d4ef85;--sheet-text:#23382a;--sheet-line:#dce5da;background:var(--sheet-bg);color:var(--sheet-text);border:1px solid var(--sheet-line);border-radius:12px;overflow:hidden;box-shadow:0 12px 32px #1837270d;word-break:break-word;font-family:'DM Sans',system-ui,sans-serif;text-align:left}
+.cs-mk-theme-editorial{--sheet-cover:#463527;--sheet-accent:#f4d7aa;--sheet-text:#3d3025;--sheet-line:#e9e0d5}
+.cs-mk-theme-minimal{--sheet-cover:#20252d;--sheet-accent:#d7e3f6;--sheet-text:#252f3c;--sheet-line:#e0e4e9}
+.cs-mk-cover{background:var(--sheet-cover);color:#fff;padding:28px 26px;position:relative}
+.cs-mk-sheet-kicker{display:block;letter-spacing:.16em;font-size:10px;font-weight:800;color:var(--sheet-accent);margin-bottom:22px}
+.cs-mk-monogram{display:grid;place-items:center;width:52px;height:52px;margin:0 0 18px;border:1px solid var(--sheet-accent);border-radius:12px;background:var(--sheet-accent);color:var(--sheet-cover);font-size:29px;font-weight:800}
+.cs-mk-cover h2{font-family:Manrope,system-ui,sans-serif;font-size:clamp(25px,3vw,40px);line-height:1.13;letter-spacing:-.04em;margin:0 0 9px;color:#fff}
+.cs-mk-niche{color:var(--sheet-accent);font-size:15px;font-weight:700;margin:0 0 8px}
+.cs-mk-meta{font-size:12px;margin:0;color:#e7eee7}
+.cs-mk-sheet-body{padding:24px 26px;display:flex;flex-direction:column;gap:22px}
+.cs-mk-sheet-body section{padding:0;margin:0;min-width:0}
+.cs-mk-sheet-body h3{font-size:16px;margin:0 0 10px;font-weight:800;color:var(--sheet-text);letter-spacing:-.02em}
+.cs-mk-sheet-body p{font-size:13px;margin:4px 0;line-height:1.55;color:var(--sheet-text)}
+.cs-mk-preline{white-space:pre-wrap}
+.cs-mk-stat-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.cs-mk-stat{border:1px solid var(--sheet-line);border-radius:8px;padding:12px;min-width:0;break-inside:avoid}
+.cs-mk-stat-platform{font-size:10px;text-transform:uppercase;font-weight:800;letter-spacing:.09em;display:block;margin-bottom:5px}
+.cs-mk-account-name{display:block;font-size:12px;margin-bottom:8px;line-height:1.25}
+.cs-mk-stat-pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cs-mk-stat-pair strong{font-size:clamp(14px,1.4vw,19px);font-weight:800;line-height:1.2;display:block;overflow-wrap:anywhere}
+.cs-mk-stat-pair small,.cs-mk-sheet-body small{display:block;font-size:10px;color:#657368;line-height:1.4}
+.cs-mk-stat p{font-size:10px;color:#657368;border-top:1px solid var(--sheet-line);padding-top:6px;margin-top:9px}
+.cs-mk-offers>div{display:flex;justify-content:space-between;gap:14px;border-bottom:1px solid var(--sheet-line);padding:8px 0;font-size:13px;break-inside:avoid}
+.cs-mk-offers>div span{text-align:right}
+.cs-mk-sheet a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
+.cs-mk-placeholder{color:#7c887e!important}
+.cs-mk-sheet-footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:5px;border-top:1px solid var(--sheet-line);padding:13px 26px;background:#f7f9f6;color:#617064;font-size:10px;margin:0;break-inside:avoid}
+.cs-mk-print-root{display:none}
+@media(max-width:1150px){.cs-mk-stat-grid{grid-template-columns:1fr}}
+@media(max-width:850px){.cs-mk-public{padding:32px 16px 50px}.cs-mk-layout{grid-template-columns:1fr}.cs-mk-preview{position:static}.cs-mk-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cs-mk-heading{flex-wrap:wrap;gap:8px}}
+@media(max-width:480px){.cs-mk-editor{padding:15px}.cs-mk-fields,.cs-mk-stat-grid{grid-template-columns:1fr}.cs-mk-cover,.cs-mk-sheet-body{padding:20px}.cs-mk-sheet-footer{padding:12px 20px}}
+@media print{
+  body.cs-mk-printing> :not(.cs-mk-print-root){display:none!important}
+  body.cs-mk-printing{background:white!important;margin:0!important;padding:0!important;height:auto!important;overflow:visible!important}
+  body.cs-mk-printing>.cs-mk-print-root{display:block!important;width:100%;margin:0;padding:0}
+  .cs-mk-print-root .cs-mk-sheet{box-shadow:none;border:0;border-radius:0;overflow:visible;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  .cs-mk-print-root .cs-mk-cover{break-inside:avoid;padding:20px 24px}
+  .cs-mk-print-root .cs-mk-cover h2{font-size:32px}
+  .cs-mk-print-root .cs-mk-sheet-body{display:block;padding:20px 24px}
+  .cs-mk-print-root .cs-mk-sheet-body section{margin-bottom:16px}
+  .cs-mk-print-root .cs-mk-sheet-body h3{break-after:avoid}
+  .cs-mk-print-root .cs-mk-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cs-mk-print-root .cs-mk-stat-pair strong{font-size:17px}
+}
