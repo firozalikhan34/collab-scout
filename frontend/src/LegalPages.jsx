@@ -5,12 +5,12 @@ import './legal.css';
 
 const contactEmail = import.meta.env.VITE_LEGAL_CONTACT_EMAIL?.trim();
 const operatorName = import.meta.env.VITE_LEGAL_BUSINESS_NAME?.trim() || 'CollabScout';
-const updated = '14 December 2026';
+const updated = '20 December 2026';
 
 export const legalPages = [
   { path: '/privacy', title: 'Privacy Policy', summary: 'What we collect, why we use it, and the choices available to you.' },
   { path: '/terms', title: 'Terms & Conditions', summary: 'The rules for using CollabScout and its brand discovery tools.' },
-  { path: '/refund-policy', title: 'Refund & Cancellation', summary: 'How paid access, cancellations, and payment issues are handled.' },
+  { path: '/refund-policy', title: 'Return, Refund & Cancellation', summary: 'Digital subscriptions, no-refund policy, cancellations and payment issues.' },
   { path: '/cookies', title: 'Cookie & Storage Policy', summary: 'How your browser session and third-party services work.' },
   { path: '/data-deletion', title: 'Data Deletion', summary: 'How to disconnect social accounts and request removal of account data.' },
 ];
@@ -51,7 +51,7 @@ function Terms() {
     <Section id="accounts" title="Your account"><p>Provide accurate account and profile information, keep your login details private, and use the service only if you can enter into an agreement under applicable law. You are responsible for activity under your account. Tell us if you believe it has been accessed without permission.</p></Section>
     <Section id="use" title="Acceptable use"><p>Use business contacts respectfully and follow applicable marketing, privacy, and anti-spam rules. Do not misuse public contact details, harass people, scrape or resell the database, bypass plan limits, impersonate a person or brand, or interfere with the service or other users.</p></Section>
     <Section id="prospects" title="Prospect information"><p>Brand details may be incomplete, outdated, or unavailable. Check the business and its contact channel before outreach. Saving a brand or unlocking a contact does not create a partnership or imply endorsement by that brand.</p></Section>
-    <Section id="plans" title="Free and paid plans"><p>Current paid plans grant 30 days of access after a successful payment is verified. The current checkout creates a one-time order; it does not automatically renew your plan. Search, contact, and social connection limits depend on the plan shown at checkout and in your dashboard. When a paid term ends, the account returns to the free plan unless you purchase another term.</p><p>Pricing is displayed in Indian rupees. Payment processing is handled by Cashfree. See the <Link to="/refund-policy">Refund & Cancellation Policy</Link> for payment problems and refund requests.</p></Section>
+    <Section id="plans" title="Free and paid plans"><p>Current paid plans grant 30 days of access after a successful payment is verified. The current checkout creates a one-time order; it does not automatically renew your plan. Search, contact, and social connection limits depend on the plan shown at checkout and in your dashboard. When a paid term ends, the account returns to the free plan unless you purchase another term.</p><p>Pricing is displayed in Indian rupees. Payment processing is handled by Cashfree. See the <Link to="/refund-policy">Return, Refund & Cancellation Policy</Link> for payment problems and refund requests.</p></Section>
     <Section id="availability" title="Availability and changes"><p>Third-party search, payment, and social services can be unavailable or change their permissions. We may update features, plan limits for future purchases, or these terms. We will not treat an unverified payment as an active purchase.</p></Section>
     <Section id="ownership" title="Content and rights"><p>You keep rights in the profile information and links you provide. CollabScout’s website, design, and software remain the property of their respective owners. Public business information remains subject to its original source and applicable rights.</p></Section>
     <Section id="contact" title="Questions or complaints"><Contact purpose="service or billing question"/></Section>
@@ -63,7 +63,7 @@ function Refunds() {
     <Section id="purchase" title="How paid access works"><p>Starter, Growth, and Professional plans are currently purchased as individual 30-day terms. Payment does not renew automatically. A new payment is required for another term. The amount and plan are shown before checkout.</p></Section>
     <Section id="failed" title="Payment succeeded but access is missing"><p>If your bank or payment provider shows a charge but the plan is not active, open Billing in your dashboard and verify the order. If access still does not appear, contact us with your account email, order ID, payment date, and a description of the issue. Do not send full card details or passwords.</p></Section>
     <Section id="cancel" title="Cancellation"><p>Because the current plans do not automatically renew, there is no recurring payment to cancel. You may stop using the service at any time. Leaving the site or signing out does not itself reverse a completed payment.</p></Section>
-    <Section id="refund" title="Refund requests"><p>We review requests involving duplicate charges, failed activation, material service problems, and other circumstances required by applicable law. Any approved refund is returned through the original payment method where possible. Processing time depends on the payment provider and bank. Nothing in this policy removes rights you have under applicable consumer law.</p><Contact purpose="refund or payment request"/></Section>
+    <Section id="refund" title="No returns or refunds"><p>CollabScout is a digital service; no physical goods are shipped or returned. Completed purchases are final and non-refundable for change of mind, unused access, unused search credits, or voluntary cancellation. This does not limit mandatory consumer rights or refunds required by applicable law, including eligible duplicate charges or failure to deliver purchased access. Report payment errors promptly with your order ID. Any refund required by law is processed through the original payment method where possible.</p><Contact purpose="refund or payment request"/></Section>
   </>;
 }
 

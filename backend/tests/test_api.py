@@ -22,13 +22,47 @@ def test_auth(client):
 def test_prices(client):
     assert [p["price"] for p in client.get("/plans").json()]==[0,449,799,1499]
 
-def test_email_verification_is_paused(client, monkeypatch):
+def test_email_verification_without_smtp(client, monkeypatch):
     monkeypatch.delenv("SMTP_HOST", raising=False)
     r=client.post("/auth/register",json={"email":"paused@example.com","password":"strong-test-password"})
+    assert r.status_code==201
     headers={"Authorization":"Bearer "+r.json()["access_token"]}
-    assert client.post("/auth/resend-verification",headers=headers).json()=={"status":"disabled"}
-    response=client.post("/auth/verify",json={"token":"x"*20})
-    assert response.status_code==410
+    assert client.post("/auth/resend-verification",headers=headers).status_code==503
+    assert client.post("/auth/verify",json={"token":"x"*20}).status_code==400
+
+def test_registration_verification(client, monkeypatch):
+    import main
+    messages=[]
+    monkeypatch.setenv("SMTP_HOST","smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM","support@example.com")
+    monkeypatch.setattr(main,"deliver_email",lambda cfg,msg:messages.append(msg))
+    r=client.post("/auth/register",json={"email":"verify@example.com","password":"strong-test-password"})
+    assert r.status_code==201
+    assert len(messages)==1
+    raw=messages[0].get_content().split("#",1)[1].split()[0]
+    assert client.post("/auth/verify",json={"token":raw}).status_code==200
+    assert client.post("/auth/verify",json={"token":raw}).status_code==400
+
+def test_admin_settings_and_curated_brand(client, monkeypatch):
+    import main
+    from sqlalchemy.orm import Session
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("INTEGRATION_SETTINGS_KEY",Fernet.generate_key().decode())
+    r=client.post("/auth/register",json={"email":"admin@example.com","password":"strong-test-password"})
+    headers={"Authorization":"Bearer "+r.json()["access_token"]}
+    assert client.get("/admin/settings",headers=headers).status_code==403
+    monkeypatch.setitem(main.app.dependency_overrides,main.admin,lambda:object())
+    r=client.put("/admin/settings/cashfree",headers=headers,json={"mode":"production","client_id":"merchant","client_secret":"secret-value","activate":True})
+    assert r.status_code==200 and "secret-value" not in r.text
+    assert r.json()["cashfree"]["active_mode"]=="production"
+    with Session(engine) as s:
+        assert "secret-value" not in s.get(main.IntegrationSetting,"cashfree_production").payload
+    brand={"name":"Local Brand","niche":"Food & Cooking","city":"Mumbai","country":"India","email":"hello@example.com","website":"https://example.com","source":"https://example.com/contact"}
+    assert client.post("/admin/brands",headers=headers,json=brand).status_code==422
+    assert client.post("/admin/brands",headers=headers,json={**brand,"location_confirmed":True}).status_code==201
+    assert client.post("/admin/brands",headers=headers,json={**brand,"location_confirmed":True}).status_code==201
+    with Session(engine) as s:
+        assert len(list(s.scalars(main.select(main.Brand))))==1
 
 def test_social_connection_configuration(client, monkeypatch):
     from cryptography.fernet import Fernet
@@ -37,6 +71,8 @@ def test_social_connection_configuration(client, monkeypatch):
     monkeypatch.setenv("YOUTUBE_CLIENT_SECRET","test-youtube-secret")
     monkeypatch.setenv("YOUTUBE_REDIRECT_URI","http://localhost:8000/social/callback/youtube")
     monkeypatch.setenv("META_CLIENT_ID","test-meta-client")
+    monkeypatch.setenv("META_REDIRECT_URI","http://localhost:8000/social/callback/facebook")
+    monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URI","http://localhost:8000/social/callback/instagram")
     monkeypatch.delenv("META_CLIENT_SECRET",raising=False)
     r=client.post("/auth/register",json={"email":"social@example.com","password":"strong-test-password"})
     headers={"Authorization":"Bearer "+r.json()["access_token"]}
