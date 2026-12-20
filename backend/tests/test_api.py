@@ -71,6 +71,8 @@ def test_social_connection_configuration(client, monkeypatch):
     monkeypatch.setenv("YOUTUBE_CLIENT_SECRET","test-youtube-secret")
     monkeypatch.setenv("YOUTUBE_REDIRECT_URI","http://localhost:8000/social/callback/youtube")
     monkeypatch.setenv("META_CLIENT_ID","test-meta-client")
+    monkeypatch.setenv("META_REDIRECT_URI","http://localhost:8000/social/callback/facebook")
+    monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URI","http://localhost:8000/social/callback/instagram")
     monkeypatch.delenv("META_CLIENT_SECRET",raising=False)
     r=client.post("/auth/register",json={"email":"social@example.com","password":"strong-test-password"})
     headers={"Authorization":"Bearer "+r.json()["access_token"]}
